@@ -10,8 +10,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 主页显示 Wi-Fi/移动数据（只读网络状态，App 仍然没有联网权限） -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Shizuku：拔眼镜后用 shell 身份关掉卡在眼镜尺寸的任务 -->
-    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+    <!-- 眼镜模式的常驻通知（里面有「退出眼镜模式」）和「可能卡尺寸」的提醒 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 恢复窗口时要能启动任意有桌面图标的 App -->
     <queries>
@@ -47,15 +47,6 @@
             android:taskAffinity="io.local.glassdesk.launcher"
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
-
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="io.local.glassdesk.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
 
         <service
             android:name=".GlassService"

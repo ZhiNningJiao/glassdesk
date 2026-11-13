@@ -48,10 +48,16 @@ import java.util.Set;
 /**
  * 眼镜桌面的核心（无障碍服务，开机自启、系统负责保活）：
  *  1. 认眼镜：外接演示屏 + USB 上有 XREAL(vendor 13080)
- *  2. 插上且已解锁 → 手机屏全黑遮罩（保持唤醒，否则眼镜跟着息屏）→ 按上次的位置恢复眼镜上的窗口
- *  3. 在眼镜上持续记录窗口（包名 + 位置），拔出前最后一次稳定的状态就是「上次」
- *  4. 眼镜上冒出没见过的 App 窗口 → 替你点 ColorOS 标题栏的「最大化」
- *  5. 拔出 → 撤遮罩，手机回桌面
+ *  2. 插上且已解锁 → 手机屏全黑遮罩（保持唤醒，否则眼镜跟着息屏）→ 重新打开上次在眼镜上用过的 App
+ *  3. 眼镜上的每个 App 窗口都弄成「干净的全屏」（见 ensureFullscreen）——这是防「拔出后卡尺寸」的关键
+ *  4. 拔出 → 撤遮罩，手机回桌面；万一有没弄成全屏的，发通知提醒去多任务划掉
+ *  5. 常驻通知里有「退出眼镜模式」，出问题时手机上有明确的退路
+ *
+ * 拔眼镜卡尺寸的规律（2026-11-13 在 ColorOS 16.0.9 上用 tools/glasses-sim.sh 实测）：
+ *  - 眼镜上是小窗（freeform）的任务，挪回手机后变成全屏模式但尺寸不清，卡在眼镜上的尺寸；
+ *  - 从手机挪到眼镜上的已有任务，会变成「全屏模式 + 旧的小窗尺寸」，拔出后同样卡；
+ *  - 点标题栏中间的最大化键进入全屏时，系统会清掉这个尺寸，之后怎么插拔都正常；
+ *  - 普通 App 改不了别人任务的窗口模式（setLaunchWindowingMode 是禁用的隐藏接口），只能点这个键。
  */
 public class GlassService extends AccessibilityService implements DisplayManager.DisplayListener {
     static final String TAG = "GlassDesk";
@@ -60,8 +66,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_RESTORE = "io.local.glassdesk.RESTORE";
     static final String ACTION_BLACK = "io.local.glassdesk.BLACK";
     static final String ACTION_POINTER = "io.local.glassdesk.POINTER";   // 调试：--ei x --ei y
-    static final String ACTION_SYNC_FOLDERS = "io.local.glassdesk.SYNC_FOLDERS";
     static final String ACTION_LAUNCHER = "io.local.glassdesk.LAUNCHER";
+    static final String ACTION_EXIT = "io.local.glassdesk.EXIT";         // 通知里的「退出眼镜模式」
+    static final String ACTION_RECENTS = "io.local.glassdesk.RECENTS";   // 通知里的「打开多任务」
+    /** 调试：把任意外接演示屏当眼镜（配合 tools/glasses-sim.sh vplug），不盖黑屏。--ez on true|false */
+    static final String ACTION_SIM = "io.local.glassdesk.SIM";
+    static final String CHANNEL = "glasses";
+    static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
 
     static volatile GlassService instance;
 
@@ -76,10 +87,11 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     /** 眼镜上当前已知的窗口 id（判断「新窗口」用） */
     private final Set<Integer> seenWindowIds = new HashSet<>();
-    /** 已经替它点过最大化、或用户自己摆过位置的包 */
-    private final Set<String> handledPkgs = new HashSet<>();
+    /** 眼镜上「不是干净全屏」的 App：拔出时它们会卡尺寸，要提醒 */
+    private final Set<String> atRisk = new java.util.LinkedHashSet<>();
 
     private final Runnable snapshotTask = this::snapshot;
+    private final Runnable riskCheck = this::updateRisk;
 
     private final BroadcastReceiver rx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
@@ -97,14 +109,18 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 toggleBlackout();
             } else if ("io.local.glassdesk.DEBUG_DRAG".equals(a)) {
                 if (touchpad != null) touchpad.debugDrag(i.getBooleanExtra("single", false));
-            } else if ("io.local.glassdesk.CLEANUP".equals(a)) {
-                java.util.Set<String> ps = new java.util.LinkedHashSet<>(java.util.Arrays.asList(
-                        String.valueOf(i.getStringExtra("pkgs")).split(",")));
-                cleanupStuckTasks(ps);
             } else if (ACTION_LAUNCHER.equals(a)) {
                 if (touchpad != null) touchpad.goGlassesHome();
-            } else if (ACTION_SYNC_FOLDERS.equals(a)) {
-                folders.sync();
+            } else if (ACTION_SIM.equals(a)) {
+                prefs().edit().putBoolean("sim_glasses", i.getBooleanExtra("on", false)).apply();
+                lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
+                Log.i(TAG, lastEvent);
+                if (simGlasses()) scan();
+            } else if (ACTION_EXIT.equals(a)) {
+                exitGlassesMode();
+            } else if (ACTION_RECENTS.equals(a)) {
+                getSystemService(android.app.NotificationManager.class).cancel(NOTIF_STUCK);
+                performGlobalAction(GLOBAL_ACTION_RECENTS);
             } else if (ACTION_POINTER.equals(a)) {
                 if (touchpad != null) touchpad.moveTo(i.getIntExtra("x", 960), i.getIntExtra("y", 540));
             }
@@ -139,8 +155,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     /** 眼镜上露出系统那个空荡荡的副屏桌面（窗口都关了/最小化了）→ 换成 GlassDesk 桌面 */
     private void maybeTakeOverHome(AccessibilityEvent e) {
-        if (glassesId == -1 || pendingUnlock || restoring) return;
-        if (folders != null && folders.isSyncing()) return;
+        if (glassesId == -1 || pendingUnlock || restoring || exited()) return;
         CharSequence cls = e.getClassName();
         if (cls == null || !cls.toString().contains("SecondaryDisplayLauncher")) return;
         long now = System.currentTimeMillis();
@@ -190,12 +205,14 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_RESTORE);
         f.addAction(ACTION_BLACK);
         f.addAction(ACTION_POINTER);
-        f.addAction(ACTION_SYNC_FOLDERS);
         f.addAction(ACTION_LAUNCHER);
-        f.addAction("io.local.glassdesk.CLEANUP");
+        f.addAction(ACTION_EXIT);
+        f.addAction(ACTION_RECENTS);
+        f.addAction(ACTION_SIM);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rx, f, Context.RECEIVER_EXPORTED);
-        handledPkgs.addAll(prefs().getStringSet("handled", new HashSet<>()));
+        getSystemService(android.app.NotificationManager.class).createNotificationChannel(
+                new android.app.NotificationChannel(CHANNEL, "眼镜模式", android.app.NotificationManager.IMPORTANCE_LOW));
         h.postDelayed(this::scan, 800);
         Log.i(TAG, "service connected");
     }
@@ -229,6 +246,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     int glassesId() { return glassesId; }
+    boolean simGlasses() { return prefs().getBoolean("sim_glasses", false); }
     boolean blackoutOn() { return black != null; }
 
     private void scan() {
@@ -244,7 +262,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (glassesId != -1) return;
         Display d = dm.getDisplay(id);
         if (!isExternal(d)) return;
-        if (!xrealOnUsb(this)) {
+        if (!xrealOnUsb(this) && !simGlasses()) {
             if (attempt < 10) h.postDelayed(() -> onGlassesCandidate(id, attempt + 1), 500);
             else lastEvent = "外接屏 " + id + " 不是 XREAL，忽略";
             return;
@@ -272,16 +290,84 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private void enterGlassesMode(int id) {
         if (id != glassesId) return;
         String key = plugKey(id);
+        if (exited()) { lastEvent = "这次插入已退出眼镜模式（重新插拔眼镜恢复）"; return; }
         boolean already = key.equals(prefs().getString("entered", ""));
-        if (!key.equals(prefs().getString("black_off", ""))) showBlackout();
+        if (!simGlasses() && !key.equals(prefs().getString("black_off", ""))) showBlackout();
+        showModeNotification();
         if (already) {
             lastEvent = "服务重连，沿用这次插入的状态";
             Log.i(TAG, lastEvent + " " + key);
             return;
         }
         prefs().edit().putString("entered", key).apply();
+        atRisk.clear();
         openLauncherOn(null);                       // 先把 GlassDesk 桌面垫在最底下
         h.postDelayed(() -> restore(id), 900);
+    }
+
+    /** 这次插入是不是被用户「退出眼镜模式」了：之后不黑屏、不自动最大化、不接管桌面，直到重新插拔 */
+    boolean exited() {
+        return glassesId != -1 && plugKey(glassesId).equals(prefs().getString("exited", ""));
+    }
+
+    /** 退路：撤黑屏和横幅，停掉所有自动操作。眼镜上的窗口留着，重新插拔眼镜回到眼镜模式。 */
+    void exitGlassesMode() {
+        if (glassesId != -1) prefs().edit().putString("exited", plugKey(glassesId)).apply();
+        hideBlackout();
+        if (notifs != null) notifs.removeBanner();
+        getSystemService(android.app.NotificationManager.class).cancel(NOTIF_MODE);
+        lastEvent = "已退出眼镜模式（重新插拔眼镜恢复）";
+        Log.i(TAG, lastEvent);
+    }
+
+    /** 手机上点「进入眼镜模式」：撤销这次插入的「退出」 */
+    void reenterGlassesMode() {
+        if (glassesId == -1) return;
+        prefs().edit().remove("exited").putString("entered", "").apply();
+        enterGlassesMode(glassesId);
+    }
+
+    private android.app.PendingIntent selfBroadcast(String action, int req) {
+        return android.app.PendingIntent.getBroadcast(this, req,
+                new Intent(action).setPackage(getPackageName()),
+                android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    /** 常驻通知：黑屏盖着手机时，下拉通知栏仍然能点到「退出眼镜模式」 */
+    private void showModeNotification() {
+        android.app.Notification n = new android.app.Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle("GlassDesk 眼镜模式")
+                .setContentText("出问题点「退出眼镜模式」；三指按住 1 秒只撤黑屏")
+                .setOngoing(true)
+                .addAction(new android.app.Notification.Action.Builder(null, "退出眼镜模式",
+                        selfBroadcast(ACTION_EXIT, 1)).build())
+                .build();
+        try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_MODE, n); }
+        catch (Exception e) { Log.w(TAG, "mode notification failed " + e); }
+    }
+
+    /** 拔出时还有没弄成全屏的 App：它们回到手机会卡尺寸，提醒去多任务划掉 */
+    private void showStuckNotification(Set<String> pkgs) {
+        StringBuilder names = new StringBuilder();
+        android.content.pm.PackageManager pm = getPackageManager();
+        for (String p : pkgs) {
+            String label = p;
+            try { label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(p, 0))); } catch (Exception ignored) { }
+            if (names.length() > 0) names.append("、");
+            names.append(label);
+        }
+        android.app.Notification n = new android.app.Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle(names + " 可能卡在眼镜尺寸")
+                .setContentText("在多任务里把它划掉，再打开就正常了")
+                .setAutoCancel(true)
+                .setContentIntent(selfBroadcast(ACTION_RECENTS, 2))
+                .addAction(new android.app.Notification.Action.Builder(null, "打开多任务",
+                        selfBroadcast(ACTION_RECENTS, 3)).build())
+                .build();
+        try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_STUCK, n); }
+        catch (Exception e) { Log.w(TAG, "stuck notification failed " + e); }
     }
 
     /** 用户手动关/开黑屏：记在这次插入上，服务重建后照旧 */
@@ -310,11 +396,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (notifs != null) notifs.removeBanner();
         LauncherActivity la = LauncherActivity.instance;
         if (la != null) la.finishAndRemoveTask();
-        lastEvent = "眼镜已拔出";
-        java.util.Set<String> toClean = new java.util.LinkedHashSet<>(plugPkgs);
-        for (JSONObject o : loadSession()) toClean.add(o.optString("pkg"));
-        plugPkgs.clear();
-        h.postDelayed(() -> cleanupStuckTasks(toClean), 900);
+        getSystemService(android.app.NotificationManager.class).cancel(NOTIF_MODE);
+        h.removeCallbacks(riskCheck);
+        lastEvent = atRisk.isEmpty() ? "眼镜已拔出" : "眼镜已拔出，可能卡尺寸：" + atRisk;
+        Log.i(TAG, lastEvent);
+        if (!atRisk.isEmpty()) showStuckNotification(new java.util.LinkedHashSet<>(atRisk));
+        atRisk.clear();
+        h.postDelayed(this::goPhoneHome, 900);
     }
 
     /** ColorOS 在点「开始投屏」之前把外接屏设成 disabled，启用后会走 onDisplayChanged */
@@ -322,7 +410,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (glassesId == -1 && id != Display.DEFAULT_DISPLAY) onGlassesCandidate(id, 0);
     }
 
-    // ---------------- ColorOS「是否开始投屏？」弹窗：插的是 XREAL 就替你点「开始」 ----------------
+    // ---------------- 「是否开始投屏？」弹窗：插的是 XREAL 就替你点「开始」 ----------------
+    //  这个弹窗是安卓自己的（DisplayManager 标志 enable_waiting_confirmation_before_mirroring），
+    //  每次插外接屏都会弹，点之前外接屏是关着的。按钮先按 AOSP 的 view id 找，找不到再按文字。
+    static final String CAST_OK_ID = "com.android.systemui:id/enable_display";
 
     private long lastCastClick = 0;
     private boolean castLoop = false;
@@ -345,11 +436,16 @@ public class GlassService extends AccessibilityService implements DisplayManager
         boolean dialog = false;
         if (wins != null) {
             for (AccessibilityWindowInfo w : wins) {
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root == null || root.getPackageName() == null
+                        || !root.getPackageName().toString().startsWith("com.android.systemui")) continue;
+                List<AccessibilityNodeInfo> byId = root.findAccessibilityNodeInfosByViewId(CAST_OK_ID);
+                if (byId != null && !byId.isEmpty()) { dialog = true; btn = byId.get(0); break; }
                 CharSequence title = w.getTitle();
                 if (title == null || !title.toString().contains("投屏")) continue;
                 dialog = true;
-                btn = findByText(w.getRoot(), "开始");
-                if (btn != null) break;
+                btn = findByText(root, "开始");
+                if (btn != null) { Log.i(TAG, "cast button by text, id=" + btn.getViewIdResourceName()); break; }
             }
         }
         if (attempt % 4 == 0) Log.i(TAG, "castTick " + attempt + " usb=" + usb + " dialog=" + dialog + " btn=" + (btn != null));
@@ -380,35 +476,6 @@ public class GlassService extends AccessibilityService implements DisplayManager
         return null;
     }
 
-    // ---------------- 拔眼镜后清理卡住的窗口 ----------------
-    //  ColorOS 把眼镜上的窗口挪回手机时不改尺寸，App 会卡在眼镜的 1920x1080 / 竖窗口尺寸（2026-11-13 实测，
-    //  旋转屏幕也救不回来）。唯一有效的是把这些任务从多任务里划掉，再打开就是正常手机尺寸。
-    //  所以拔出后：打开手机多任务 → 对准这些 App 的卡片往上划 → 回桌面。
-
-    private final java.util.Set<String> plugPkgs = new java.util.LinkedHashSet<>();
-    private final java.util.Set<String> cleanLabels = new java.util.HashSet<>();
-    private int cleanRounds;
-
-    private void cleanupStuckTasks(java.util.Set<String> pkgs) {
-        Log.i(TAG, "cleanup " + pkgs + " shizuku=" + Shell.status());
-        if (pkgs.isEmpty() || !Shell.granted()) {
-            if (!pkgs.isEmpty()) lastEvent = "Shizuku " + Shell.status() + "，眼镜上用过的 App 可能要你自己在多任务里划掉";
-            goPhoneHome();
-            return;
-        }
-        Point ps = new Point();
-        Display d0 = dm.getDisplay(Display.DEFAULT_DISPLAY);
-        if (d0 != null) d0.getRealSize(ps); else ps.set(1080, 2376);
-        new Thread(() -> {
-            java.util.List<String> removed = Shell.removeStuckTasks(pkgs, ps.x, ps.y);
-            h.post(() -> {
-                lastEvent = removed == null ? "Shizuku 调用失败" : "已修好 " + removed.size() + " 个从眼镜回来的窗口 " + removed;
-                Log.i(TAG, lastEvent);
-                goPhoneHome();
-            });
-        }, "glassdesk-cleanup").start();
-    }
-
     private void goPhoneHome() {
         try {
             Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -421,30 +488,27 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
     }
 
-    // ---------------- 窗口事件：记录 + 自动最大化 ----------------
+    // ---------------- 窗口事件：记录 + 保证全屏 ----------------
 
     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
         int t = e.getEventType();
         if (t == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
-            if (notifs != null) notifs.onEvent(e);
+            if (notifs != null && !exited()) notifs.onEvent(e);
             return;
         }
         if (folders != null && e.getDisplayId() == Display.DEFAULT_DISPLAY && e.getPackageName() != null
                 && FolderSync.LAUNCHER.contentEquals(e.getPackageName())) {
-            folders.onLauncherEvent();      // 被动同步桌面文件夹
+            folders.onLauncherEvent();      // 被动同步桌面文件夹（只读，不点）
         }
         if (t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || t == AccessibilityEvent.TYPE_VIEW_SCROLLED) return;
         if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && glassesId != -1 && e.getDisplayId() == glassesId) {
             maybeTakeOverHome(e);
-            if (e.getPackageName() != null && e.getClassName() != null) {
-                lastActivity.put(e.getPackageName().toString(), e.getClassName().toString());
-            }
         }
         if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && e.getDisplayId() == Display.DEFAULT_DISPLAY
                 && e.getPackageName() != null && e.getPackageName().toString().startsWith("com.android.systemui")) {
             acceptCastDialog();
         }
-        if (glassesId == -1 || pendingUnlock) return;
+        if (glassesId == -1 || pendingUnlock || exited()) return;
         if (t == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             AccessibilityNodeInfo src = e.getSource();
             if (src != null && "com.android.systemui:id/close_window".equals(src.getViewIdResourceName())
@@ -458,30 +522,34 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
         List<AccessibilityWindowInfo> wins = glassesWindows();
         if (wins == null) return;
-        Rect full = fullRect();
         for (AccessibilityWindowInfo w : wins) {
             if (seenWindowIds.contains(w.getId())) continue;
             seenWindowIds.add(w.getId());
             String pkg = pkgOf(w);
             if (pkg == null) continue;
             if (!isUserApp(pkg) && !pkg.equals(getPackageName())) continue;
-            if (isUserApp(pkg)) plugPkgs.add(pkg);
             final int wid = w.getId();
-            h.postDelayed(() -> autoMaximize(wid, pkg, 0), 700);
+            h.postDelayed(() -> ensureFullscreen(wid, pkg, 0, 0), 700);
         }
         if (!restoring) {
             h.removeCallbacks(snapshotTask);
             h.postDelayed(snapshotTask, 1500);
         }
-        // 不管是不是新窗口：最上层的 App 被铺满却只画中间一条（竖屏 App，或系统记住了上次的铺满）→ 撤回
-        h.removeCallbacks(letterboxCheck);
-        h.postDelayed(letterboxCheck, 1200);
+        h.removeCallbacks(riskCheck);
+        h.postDelayed(riskCheck, 2500);
     }
 
     private List<AccessibilityWindowInfo> glassesWindows() {
         if (glassesId == -1) return null;
         SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
         return all.get(glassesId);
+    }
+
+    private AccessibilityWindowInfo windowById(int id) {
+        List<AccessibilityWindowInfo> wins = glassesWindows();
+        if (wins == null) return null;
+        for (AccessibilityWindowInfo w : wins) if (w.getId() == id) return w;
+        return null;
     }
 
     private Rect fullRect() {
@@ -510,179 +578,94 @@ public class GlassService extends AccessibilityService implements DisplayManager
         return getPackageManager().getLaunchIntentForPackage(pkg) != null;
     }
 
-    /** 在窗口的标题栏里找「最大化」按钮点一下 */
-    private void autoMaximize(int windowId, String pkg, int attempt) {
-        if (glassesId == -1) return;
-        List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return;
-        AccessibilityWindowInfo target = null;
-        for (AccessibilityWindowInfo w : wins) if (w.getId() == windowId) target = w;
-        if (target == null) return;
-        Rect wb = new Rect();
-        target.getBoundsInScreen(wb);
-        if (isLetterboxed(wb)) { undoMaximize(pkg, wb); return; }      // 已经被铺满、但 App 只画中间一条
-        if (nearlyFull(wb, fullRect())) { markHandled(pkg); h.postDelayed(() -> undoIfLetterboxed(pkg), 1500); return; }
-        if (keepPortrait(pkg)) {
-            lastEvent = pkg + " 只支持竖屏，保持竖窗口";
-            Log.i(TAG, lastEvent);
-            return;
-        }
+    static final String MAXIMIZE_ID = "com.android.systemui:id/maximize_window";
+    static final String CAPTION_ID = "com.android.systemui:id/caption";
 
-        AccessibilityNodeInfo btn = null;
-        for (AccessibilityWindowInfo w : wins) {          // 标题栏可能在 App 窗口里，也可能是 SystemUI 的独立窗口
-            AccessibilityNodeInfo root = w.getRoot();
-            if (root == null) continue;
-            btn = findMaximize(root, wb);
-            if (btn != null) break;
-        }
-        if (btn != null) {
-            boolean ok = btn.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-            lastEvent = "自动最大化 " + pkg + (ok ? "" : "（点击失败）");
-            Log.i(TAG, lastEvent);
-            if (ok) {
-                markHandled(pkg);
-                h.postDelayed(() -> undoIfLetterboxed(pkg), 1500);
-            }
-        } else if (attempt < 4) {
-            h.postDelayed(() -> autoMaximize(windowId, pkg, attempt + 1), 500);
-        } else {
-            lastEvent = "没找到 " + pkg + " 的最大化按钮";
-            Log.w(TAG, lastEvent);
-        }
-    }
-
-    /** 每个 App 最近一次在眼镜上显示的 Activity 类名（无障碍窗口事件里带的） */
-    private final Map<String, String> lastActivity = new HashMap<>();
-    private final Map<String, Boolean> portraitCache = new HashMap<>();
-
-    /**
-     * 这个 App 只能竖屏，就别强行铺满（我定的）：
-     * Android 16 在大屏上会忽略「目标版本 36 及以上」App 的竖屏锁定，这类照样铺满；
-     * 目标版本低、又在清单里锁了竖屏的（微信、网易云这类），铺满了也只是两边黑边，保持手机形状的竖窗口。
-     */
-    boolean keepPortrait(String pkg) {
-        if (prefs().getStringSet("portrait_pkgs", new HashSet<>()).contains(pkg)) return true;
-        String cls = lastActivity.get(pkg);
-        String key = pkg + "/" + cls;
-        Boolean c = portraitCache.get(key);
-        if (c != null) return c;
-        boolean keep = false;
-        try {
-            android.content.pm.PackageManager pm = getPackageManager();
-            android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-            if (ai.targetSdkVersion < 36) {
-                android.content.pm.ActivityInfo act = null;
-                if (cls != null && !cls.startsWith("android.")) {
-                    try { act = pm.getActivityInfo(new android.content.ComponentName(pkg, cls), 0); } catch (Exception ignored) { }
-                }
-                if (act == null) {
-                    Intent li = pm.getLaunchIntentForPackage(pkg);
-                    android.content.pm.ResolveInfo ri = li == null ? null : pm.resolveActivity(li, 0);
-                    if (ri != null) act = ri.activityInfo;
-                }
-                if (act != null) {
-                    int o = act.screenOrientation;
-                    keep = o == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                            || o == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                            || o == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
-                            || o == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT;
-                }
-                Log.i(TAG, "orientation " + key + " target=" + ai.targetSdkVersion
-                        + " screenOrientation=" + (act == null ? "?" : act.screenOrientation) + " keepPortrait=" + keep);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "orientation check failed " + pkg + " " + e);
-        }
-        portraitCache.put(key, keep);
-        return keep;
+    /** 窗口标题栏：SystemUI 画的那一条（←、最小化、最大化/还原、关闭） */
+    private static final class Caption {
+        final Rect bounds = new Rect();
+        final Rect button = new Rect();     // 中间的最大化/还原键
+        boolean spansDisplay(Rect full) { return bounds.left <= full.left + 4 && bounds.right >= full.right - 4; }
     }
 
     /**
-     * 最大化后 App 实际画的内容只占窗口宽度一小半（两边黑边）= 它在运行时把自己锁成了竖屏（微信就是，清单里看不出来）。
-     * 这种就把最大化撤回成竖窗口，并记住，下次不再铺满。
+     * 属于这个 App 窗口的标题栏：顶边和 App 窗口顶边对齐、横向盖住 App 窗口的中线。
+     * 干净全屏时标题栏横跨整块屏（竖屏 App 加了黑边也是）；小窗、或「全屏+旧尺寸」时和窗口一样宽。
      */
-    private void undoIfLetterboxed(String pkg) {
+    private Caption captionFor(Rect wb) {
         List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return;
+        if (wins == null) return null;
+        Caption best = null;
+        int bestScore = Integer.MAX_VALUE;
         for (AccessibilityWindowInfo w : wins) {
-            if (!pkg.equals(pkgOf(w))) continue;
-            Rect wb = new Rect(), rb = new Rect();
-            w.getBoundsInScreen(wb);
-            if (isLetterboxed(wb)) { undoMaximize(pkg, wb); return; }
             AccessibilityNodeInfo root = w.getRoot();
-            if (root == null) return;
-            // 根节点可能是整窗的 DecorView，往下找第一层「明显比窗口窄」的大块内容
-            Rect content = widestChildBounds(root, wb);
-            if (content == null) return;
-            rb.set(content);
-            Log.i(TAG, "letterbox check " + pkg + " window=" + wb.toShortString() + " content=" + rb.toShortString());
-            if (rb.width() >= wb.width() * 0.6f) return;
-            undoMaximize(pkg, wb);
-            return;
+            if (root == null || root.getPackageName() == null
+                    || !root.getPackageName().toString().startsWith("com.android.systemui")) continue;
+            List<AccessibilityNodeInfo> btns = root.findAccessibilityNodeInfosByViewId(MAXIMIZE_ID);
+            if (btns == null) continue;
+            for (AccessibilityNodeInfo b : btns) {
+                Caption c = new Caption();
+                b.getBoundsInScreen(c.button);
+                AccessibilityNodeInfo bar = b;
+                for (int i = 0; i < 6 && bar != null && !CAPTION_ID.equals(bar.getViewIdResourceName()); i++) bar = bar.getParent();
+                if (bar != null) bar.getBoundsInScreen(c.bounds); else w.getBoundsInScreen(c.bounds);
+                if (wb.centerX() < c.bounds.left || wb.centerX() > c.bounds.right) continue;
+                int dTop = Math.abs(c.bounds.top - wb.top);
+                if (dTop > 120) continue;
+                int score = dTop + Math.abs(c.bounds.left - wb.left) + Math.abs(c.bounds.right - wb.right);
+                if (score < bestScore) { bestScore = score; best = c; }
+            }
         }
+        return best;
     }
 
-    /** 窗口高度占满、宽度不到一半多：系统给竖屏 App 加了黑边（报给无障碍的窗口只剩中间那一条） */
-    private boolean isLetterboxed(Rect wb) {
+    /**
+     * 把眼镜上这个 App 的任务弄成「干净的全屏」：点标题栏中间的键，直到标题栏横跨整块屏。
+     *  小窗 → 点 1 次；从手机挪过来的「全屏 + 旧尺寸」→ 点 2 次（先变小窗，再全屏时系统清掉旧尺寸）。
+     * 用注入的真实点击：无障碍 ACTION_CLICK 点不动「还原」。
+     */
+    private void ensureFullscreen(int windowId, String pkg, int clicks, int attempt) {
+        if (glassesId == -1 || exited()) return;
+        AccessibilityWindowInfo app = windowById(windowId);
+        if (app == null) return;                                   // 窗口关了或挪走了
+        Rect wb = new Rect();
+        app.getBoundsInScreen(wb);
+        Caption c = captionFor(wb);
+        if (c == null) {
+            if (attempt < 6) h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks, attempt + 1), 500);
+            else Log.w(TAG, "没找到 " + pkg + " 的标题栏 " + wb.toShortString());
+            return;
+        }
+        if (c.spansDisplay(fullRect())) {
+            if (clicks > 0) { lastEvent = "已全屏 " + pkg + "（点了 " + clicks + " 次）"; Log.i(TAG, lastEvent); }
+            atRisk.remove(pkg);
+            return;
+        }
+        if (clicks >= 3) { lastEvent = pkg + " 点了 3 次还不是全屏"; Log.w(TAG, lastEvent); return; }
+        boolean ok = tapGlasses(c.button.centerX(), c.button.centerY());
+        Log.i(TAG, "全屏 " + pkg + " 第 " + (clicks + 1) + " 次 window=" + wb.toShortString()
+                + " caption=" + c.bounds.toShortString() + (ok ? "" : " 注入失败"));
+        h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks + 1, 0), 900);
+    }
+
+    /** 记下眼镜上哪些 App 不是干净全屏（拔出时会卡）。看不见的窗口无障碍不报，保留上次的判断。 */
+    private void updateRisk() {
+        List<AccessibilityWindowInfo> wins = glassesWindows();
+        if (wins == null) return;
         Rect full = fullRect();
-        if (!(wb.height() >= full.height() * 0.85f && wb.width() < full.width() * 0.6f)) return false;
-        // 竖窗口（已撤回）和「铺满加黑边」的 App 窗口长得一样，区别在标题栏：铺满时标题栏横跨整屏
-        List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return false;
+        Set<String> visible = new HashSet<>(), risky = new HashSet<>();
         for (AccessibilityWindowInfo w : wins) {
-            String p = pkgOf(w);
-            if (p == null || !p.startsWith("com.android.systemui")) continue;
-            Rect r = new Rect();
-            w.getBoundsInScreen(r);
-            if (r.top <= 2 && r.height() < 120) return r.width() >= full.width() * 0.9f && wb.top <= 2;
+            String pkg = pkgOf(w);
+            if (pkg == null || !isUserApp(pkg)) continue;
+            visible.add(pkg);
+            Rect wb = new Rect();
+            w.getBoundsInScreen(wb);
+            Caption c = captionFor(wb);
+            if (c != null && !c.spansDisplay(full)) risky.add(pkg);
         }
-        return false;
+        atRisk.removeIf(p -> visible.contains(p) && !risky.contains(p));
+        atRisk.addAll(risky);
     }
-
-    /** 撤回最大化：点眼镜顶部标题栏的最大化/还原键（加黑边时标题栏仍横跨整屏，所以不按窗口宽度限定），并记住这个 App */
-    private void undoMaximize(String pkg, Rect wb) {
-        if (pkg.equals(getPackageName())) return;                 // 自己的眼镜桌面永远铺满
-        if (!isTopApp(pkg)) { Log.i(TAG, "undo skip, not top: " + pkg); return; }   // 顶部那排键属于最上层的窗口
-        AccessibilityNodeInfo btn = captionButton("com.android.systemui:id/maximize_window", wb);
-        if (btn == null) btn = captionButton("com.android.systemui:id/maximize_window", fullRect());
-        // 已铺满的窗口，ColorOS 不认无障碍的 ACTION_CLICK 还原，要注入一次真实点击
-        boolean ok = false;
-        if (btn != null) {
-            Rect r = new Rect();
-            btn.getBoundsInScreen(r);
-            ok = tapGlasses(r.centerX(), r.centerY());
-            h.postDelayed(() -> centerWindow(pkg, 0), 900);
-        }
-        lastEvent = pkg + " 只支持竖屏，撤回最大化" + (ok ? "" : "（没点到还原键）");
-        Log.i(TAG, lastEvent);
-        java.util.Set<String> set = new HashSet<>(prefs().getStringSet("portrait_pkgs", new HashSet<>()));
-        set.add(pkg);
-        prefs().edit().putStringSet("portrait_pkgs", set).apply();
-    }
-
-    private final Map<String, Long> lastUndo = new HashMap<>();
-    private final Runnable letterboxCheck = () -> {
-        List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return;
-        AccessibilityWindowInfo top = null;
-        for (AccessibilityWindowInfo w : wins) {
-            if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || pkgOf(w) == null) continue;
-            if (pkgOf(w).startsWith("com.android.systemui")) continue;   // 窗口标题栏也是 SystemUI 的应用窗口，层级最高，不算
-            if (top == null || w.getLayer() > top.getLayer()) top = w;
-        }
-        if (top == null) { Log.i(TAG, "lbcheck: no top app"); return; }
-        String pkg = pkgOf(top);
-        Rect wb = new Rect();
-        top.getBoundsInScreen(wb);
-        Log.i(TAG, "lbcheck top=" + pkg + " " + wb.toShortString() + " letterboxed=" + isLetterboxed(wb));
-        if (pkg.equals(getPackageName()) || !isUserApp(pkg)) return;
-        if (!isLetterboxed(wb)) return;
-        long now = System.currentTimeMillis();
-        Long last = lastUndo.get(pkg);
-        if (last != null && now - last < 4000) return;            // 防抖：同一个 App 4 秒内只撤一次
-        lastUndo.put(pkg, now);
-        undoMaximize(pkg, wb);
-    };
 
     /** pkg 是不是眼镜上最上层的 App 窗口 */
     private boolean isTopApp(String pkg) {
@@ -704,117 +687,6 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 .setDisplayId(glassesId)
                 .addStroke(new android.accessibilityservice.GestureDescription.StrokeDescription(p, 0, 40))
                 .build(), null, null);
-    }
-
-    /**
-     * 还原后 ColorOS 常把竖窗口摆到屏幕外（实测微信落在 [276,684][804,1764]，下半截出屏）。
-     * 模拟按住它的标题栏拖到屏幕正中、顶到最上面。
-     */
-    private void centerWindow(String pkg, int attempt) {
-        List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return;
-        Rect full = fullRect();
-        Rect app = null, caption = null;
-        for (AccessibilityWindowInfo w : wins) {
-            if (pkg.equals(pkgOf(w))) { app = new Rect(); w.getBoundsInScreen(app); }
-        }
-        if (app == null) return;
-        for (AccessibilityWindowInfo w : wins) {
-            Rect r = new Rect();
-            w.getBoundsInScreen(r);
-            if (r.top == app.top && r.left == app.left && r.height() < 120 && r.width() == app.width()) caption = r;
-        }
-        int targetLeft = Math.max(0, (full.width() - app.width()) / 2);
-        int dx = targetLeft - app.left, dy = -app.top;
-        Log.i(TAG, "center " + pkg + " app=" + app.toShortString() + " caption=" + (caption == null ? "?" : caption.toShortString()) + " d=" + dx + "," + dy);
-        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-        if (caption == null) {
-            if (attempt < 3) h.postDelayed(() -> centerWindow(pkg, attempt + 1), 500);
-            return;
-        }
-        // 抓标题栏左段（避开右边的最小化/最大化/关闭键）
-        float sx = caption.left + Math.min(120, caption.width() / 4f), sy = caption.centerY();
-        float ex = clampF(sx + dx, 1, full.width() - 2), ey = clampF(sy + dy, 1, full.height() - 2);
-        android.graphics.Path p = new android.graphics.Path();
-        p.moveTo(sx, sy);
-        p.lineTo(sx + 1, sy);
-        p.lineTo(ex, ey);
-        dispatchGesture(new android.accessibilityservice.GestureDescription.Builder()
-                .setDisplayId(glassesId)
-                .addStroke(new android.accessibilityservice.GestureDescription.StrokeDescription(p, 0, 700))
-                .build(), null, null);
-        if (attempt < 2) h.postDelayed(() -> centerWindow(pkg, attempt + 1), 1200);   // 拖完再看一眼，没到位再补一次
-    }
-
-    private static float clampF(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
-
-    /** 从根往下找：第一块高度接近整窗、但宽度明显不同于窗口的内容区域；都和窗口一样宽就返回窗口本身 */
-    private static Rect widestChildBounds(AccessibilityNodeInfo n, Rect wb) {
-        java.util.ArrayDeque<AccessibilityNodeInfo> q = new java.util.ArrayDeque<>();
-        q.add(n);
-        int guard = 0;
-        while (!q.isEmpty() && guard++ < 60) {
-            AccessibilityNodeInfo c = q.poll();
-            Rect r = new Rect();
-            c.getBoundsInScreen(r);
-            if (r.height() >= wb.height() * 0.7f && r.width() < wb.width() * 0.95f && r.width() > 0) return r;
-            for (int i = 0; i < c.getChildCount(); i++) {
-                AccessibilityNodeInfo ch = c.getChild(i);
-                if (ch != null) q.add(ch);
-            }
-        }
-        return new Rect(wb);
-    }
-
-    /** 眼镜上某个窗口标题栏里的按钮（按 view id 找，限定在窗口顶部） */
-    private AccessibilityNodeInfo captionButton(String viewId, Rect wb) {
-        List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return null;
-        for (AccessibilityWindowInfo w : wins) {
-            AccessibilityNodeInfo root = w.getRoot();
-            if (root == null) continue;
-            List<AccessibilityNodeInfo> l = root.findAccessibilityNodeInfosByViewId(viewId);
-            if (l == null) continue;
-            for (AccessibilityNodeInfo b : l) {
-                Rect r = new Rect();
-                b.getBoundsInScreen(r);
-                if (r.top >= wb.top - 80 && r.bottom <= wb.top + 120 && r.left >= wb.left - 10 && r.right <= wb.right + 10) return b;
-            }
-        }
-        return null;
-    }
-
-    private static final String[] MAX_WORDS = {"最大化", "maximize", "maximise", "全屏", "放大"};
-
-    private AccessibilityNodeInfo findMaximize(AccessibilityNodeInfo n, Rect winBounds) {
-        if (n == null) return null;
-        String s = ((n.getContentDescription() == null ? "" : n.getContentDescription()) + "|"
-                + (n.getText() == null ? "" : n.getText()) + "|"
-                + (n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName())).toLowerCase();
-        for (String k : MAX_WORDS) {
-            if (s.contains(k) && !s.contains("restore") && !s.contains("还原")) {
-                Rect b = new Rect();
-                n.getBoundsInScreen(b);
-                // 必须在这个窗口顶部的标题栏范围内
-                boolean inCaption = b.top >= winBounds.top - 80 && b.bottom <= winBounds.top + 120
-                        && b.left >= winBounds.left - 10 && b.right <= winBounds.right + 10;
-                if (inCaption) {
-                    AccessibilityNodeInfo c = n;
-                    while (c != null && !c.isClickable()) c = c.getParent();
-                    if (c != null) return c;
-                }
-            }
-        }
-        for (int i = 0; i < n.getChildCount(); i++) {
-            AccessibilityNodeInfo r = findMaximize(n.getChild(i), winBounds);
-            if (r != null) return r;
-        }
-        return null;
-    }
-
-    private void markHandled(String pkg) {
-        handledPkgs.add(pkg);
-        prefs().edit().putStringSet("handled", new HashSet<>(handledPkgs)).apply();
     }
 
     // ---------------- 会话：记录与恢复 ----------------
@@ -899,6 +771,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         List<JSONObject> session = loadSession();
         int i = indexOf(session, best);
         if (i >= 0) { session.remove(i); saveSession(session); }
+        atRisk.remove(best);
         lastEvent = "关闭了 " + best + "，不再恢复";
         Log.i(TAG, lastEvent);
     }

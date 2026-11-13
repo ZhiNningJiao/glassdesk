@@ -9,7 +9,7 @@
 #   open <pkg/activity> [displayId]  在眼镜屏（或指定屏）上打开 App（不指定尺寸，交给系统）
 #   tasks [包名...]        列出任务：taskId 显示屏 窗口模式 尺寸 包名
 #   shot <文件.png>        截眼镜画面
-#   vplug / vunplug        不插眼镜时用：开/关一块 1920x1080 的「模拟辅助显示屏」
+#   vplug [dpi] / vunplug  不插眼镜时用：开/关一块 1920x1080 的「模拟辅助显示屏」（默认 213 dpi，和眼镜一样）
 #                          （开发者选项同名功能）。删掉它和拔眼镜一样会把窗口挪回手机，
 #                          小窗同样会卡尺寸。手机息屏或锁屏时它不出画面、点不了。
 # 环境变量: GLASSDESK_SERIAL（adb 序列号，例如 192.0.2.10:5555）
@@ -59,7 +59,7 @@ case "$cmd" in
   shot)
     a exec-out screencap -p -d "$(phys_id)" > "$1" && echo "已保存 $1" ;;
   vplug)
-    a shell settings put global overlay_display_devices 1920x1080/213; sleep 3
+    a shell settings put global overlay_display_devices "1920x1080/${1:-213}"; sleep 3
     a shell dumpsys window displays | grep -oE 'mDisplayId=[0-9]+' | grep -v '=0$' | sed 's/mDisplayId=/模拟屏 displayId=/' ;;
   vunplug)
     a shell settings put global overlay_display_devices null; sleep 2; echo "模拟屏已删除" ;;

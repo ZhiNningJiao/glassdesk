@@ -31,6 +31,18 @@ public class MainActivity extends Activity {
         addButton(col, "2. 授予悬浮窗权限（黑屏用）",
                 () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:" + getPackageName()))));
+        addButton(col, "3. 允许通知（眼镜模式的常驻通知里有「退出」）",
+                () -> requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1));
+        addButton(col, "退出眼镜模式（撤黑屏、停掉自动操作，重新插拔眼镜恢复）", () -> {
+            GlassService s = GlassService.instance;
+            if (s != null) s.exitGlassesMode();
+            refresh();
+        });
+        addButton(col, "重新进入眼镜模式", () -> {
+            GlassService s = GlassService.instance;
+            if (s != null) s.reenterGlassesMode();
+            refresh();
+        });
         addButton(col, "在眼镜上恢复上次的窗口", () -> {
             GlassService s = GlassService.instance;
             if (s != null && s.glassesId() != -1) s.restore(s.glassesId());
@@ -46,14 +58,9 @@ public class MainActivity extends Activity {
             if (s != null) s.setGyroMode(!s.gyroMode());
             refresh();
         });
-        addButton(col, "授权 Shizuku（拔眼镜自动修窗口用）", () -> { Shell.requestPermission(); refresh(); });
-        addButton(col, "同步桌面文件夹（眼镜启动器分类用）", () -> {
-            GlassService s = GlassService.instance;
-            if (s != null && s.folders != null) s.folders.sync();
-        });
         addButton(col, "清空窗口记录", () -> {
             getSharedPreferences("glassdesk", MODE_PRIVATE).edit()
-                    .remove("session").remove("handled").apply();
+                    .remove("session").apply();
             refresh();
         });
         addButton(col, "刷新", this::refresh);
@@ -82,9 +89,11 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder("GlassDesk\n\n");
         sb.append("无障碍服务：").append(s != null ? "✅ 运行中" : "❌ 未开启").append('\n');
         sb.append("悬浮窗权限：").append(Settings.canDrawOverlays(this) ? "✅" : "❌").append('\n');
-        sb.append("Shizuku：").append(Shell.status()).append('\n');
+        sb.append("通知权限：").append(checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED ? "✅" : "❌").append('\n');
         if (s != null) {
-            sb.append("眼镜：").append(s.glassesId() == -1 ? "未连接" : "display " + s.glassesId()).append('\n');
+            sb.append("眼镜：").append(s.glassesId() == -1 ? "未连接" : "display " + s.glassesId()
+                    + (s.exited() ? "（已退出眼镜模式）" : "")).append('\n');
             sb.append("黑屏：").append(s.blackoutOn() ? "开" : "关").append('\n');
             sb.append("最近：").append(s.lastEvent).append('\n');
         }
