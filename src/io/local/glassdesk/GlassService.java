@@ -85,8 +85,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private WindowManager blackWm;
     String lastEvent = "服务已启动";
 
-    /** 眼镜上当前已知的窗口 id（判断「新窗口」用） */
-    private final Set<Integer> seenWindowIds = new HashSet<>();
+    /** 正在被 ensureFullscreen 处理的窗口 id */
+    private final Set<Integer> fsInFlight = new HashSet<>();
+    /** 已经确认是干净全屏（或点了 3 次放弃）的窗口 id；没进这里的窗口每次露出来都会再处理 */
+    private final Set<Integer> fsDone = new HashSet<>();
     /** 眼镜上「不是干净全屏」的 App：拔出时它们会卡尺寸，要提醒 */
     private final Set<String> atRisk = new java.util.LinkedHashSet<>();
 
@@ -268,7 +270,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
             return;
         }
         glassesId = id;
-        seenWindowIds.clear();
+        fsInFlight.clear();
+        fsDone.clear();
         KeyguardManager km = getSystemService(KeyguardManager.class);
         if (km.isKeyguardLocked()) {
             pendingUnlock = true;
@@ -391,7 +394,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         glassesId = -1;
         pendingUnlock = false;
         restoring = false;
-        seenWindowIds.clear();
+        fsInFlight.clear();
+        fsDone.clear();
         hideBlackout();
         if (notifs != null) notifs.removeBanner();
         LauncherActivity la = LauncherActivity.instance;
@@ -522,13 +526,14 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
         List<AccessibilityWindowInfo> wins = glassesWindows();
         if (wins == null) return;
+        // 无障碍只报看得见的窗口：被盖住的这次处理不了，等它重新露出来时还会走到这里
         for (AccessibilityWindowInfo w : wins) {
-            if (seenWindowIds.contains(w.getId())) continue;
-            seenWindowIds.add(w.getId());
+            int wid = w.getId();
+            if (fsDone.contains(wid) || fsInFlight.contains(wid)) continue;
             String pkg = pkgOf(w);
             if (pkg == null) continue;
             if (!isUserApp(pkg) && !pkg.equals(getPackageName())) continue;
-            final int wid = w.getId();
+            fsInFlight.add(wid);
             h.postDelayed(() -> ensureFullscreen(wid, pkg, 0, 0), 700);
         }
         if (!restoring) {
@@ -622,30 +627,51 @@ public class GlassService extends AccessibilityService implements DisplayManager
     /**
      * 把眼镜上这个 App 的任务弄成「干净的全屏」：点标题栏中间的键，直到标题栏横跨整块屏。
      *  小窗 → 点 1 次；从手机挪过来的「全屏 + 旧尺寸」→ 点 2 次（先变小窗，再全屏时系统清掉旧尺寸）。
-     * 用注入的真实点击：无障碍 ACTION_CLICK 点不动「还原」。
+     * 用注入的真实点击（无障碍 ACTION_CLICK 点不动「还原」），所以每次点之前都确认它是眼镜上最上层的
+     * App 窗口——否则这一下可能落到刚盖上来的别的 App 上。
+     * 标题栏按钮没有描述文字，分不出此刻是「最大化」还是「还原」，只能看标题栏宽度。
      */
     private void ensureFullscreen(int windowId, String pkg, int clicks, int attempt) {
-        if (glassesId == -1 || exited()) return;
+        if (glassesId == -1 || exited()) { fsInFlight.remove(windowId); return; }
         AccessibilityWindowInfo app = windowById(windowId);
-        if (app == null) return;                                   // 窗口关了或挪走了
+        if (app == null) {                                         // 被盖住或关掉了：露出来时再处理
+            fsInFlight.remove(windowId);
+            finishPkg(pkg);
+            return;
+        }
         Rect wb = new Rect();
         app.getBoundsInScreen(wb);
         Caption c = captionFor(wb);
-        if (c == null) {
-            if (attempt < 6) h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks, attempt + 1), 500);
-            else Log.w(TAG, "没找到 " + pkg + " 的标题栏 " + wb.toShortString());
-            return;
-        }
-        if (c.spansDisplay(fullRect())) {
+        if (c != null && c.spansDisplay(fullRect())) {
             if (clicks > 0) { lastEvent = "已全屏 " + pkg + "（点了 " + clicks + " 次）"; Log.i(TAG, lastEvent); }
+            fsDone.add(windowId);
+            fsInFlight.remove(windowId);
             atRisk.remove(pkg);
+            finishPkg(pkg);
             return;
         }
-        if (clicks >= 3) { lastEvent = pkg + " 点了 3 次还不是全屏"; Log.w(TAG, lastEvent); return; }
+        if (c == null || !isTopApp(pkg)) {
+            if (attempt < 8) {
+                h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks, attempt + 1), 500);
+            } else {
+                Log.w(TAG, pkg + (c == null ? " 没找到标题栏 " : " 一直不在最上层 ") + wb.toShortString());
+                fsInFlight.remove(windowId);
+                finishPkg(pkg);
+            }
+            return;
+        }
+        if (clicks >= 3) {
+            lastEvent = pkg + " 点了 3 次还不是全屏";
+            Log.w(TAG, lastEvent);
+            fsDone.add(windowId);
+            fsInFlight.remove(windowId);
+            finishPkg(pkg);
+            return;
+        }
         boolean ok = tapGlasses(c.button.centerX(), c.button.centerY());
         Log.i(TAG, "全屏 " + pkg + " 第 " + (clicks + 1) + " 次 window=" + wb.toShortString()
                 + " caption=" + c.bounds.toShortString() + (ok ? "" : " 注入失败"));
-        h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks + 1, 0), 900);
+        h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks + 1, 0), 1200);
     }
 
     /** 记下眼镜上哪些 App 不是干净全屏（拔出时会卡）。看不见的窗口无障碍不报，保留上次的判断。 */
@@ -776,25 +802,60 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Log.i(TAG, lastEvent);
     }
 
+    /**
+     * 按「最久 → 最近」的顺序一个一个打开：开一个、等它变成干净全屏，再开下一个。
+     * 一起开的话后开的会盖住先开的，正在点标题栏的那个会被挡住，注入的点击也可能落到别的 App 上。
+     */
     void restore(int id) {
         String json = prefs().getString("session", "[]");
         JSONArray arr;
         try { arr = new JSONArray(json); } catch (Exception e) { arr = new JSONArray(); }
         if (arr.length() == 0) { lastEvent = "眼镜模式（没有上次的窗口）"; return; }
         restoring = true;
-        Rect full = fullRect();
-        long delay = 400;
+        restoreQueue.clear();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
-            if (o == null) continue;
-            String pkg = o.optString("pkg");
-            Rect r = o.optBoolean("full") ? new Rect(full)
-                    : new Rect(o.optInt("l"), o.optInt("t"), o.optInt("r"), o.optInt("b"));
-            h.postDelayed(() -> launchOn(pkg, id, r), delay);
-            delay += 900;
+            if (o != null && !o.optString("pkg").isEmpty()) restoreQueue.add(o.optString("pkg"));
         }
-        final int n = arr.length();
-        h.postDelayed(() -> { restoring = false; lastEvent = "已恢复 " + n + " 个窗口"; snapshot(); }, delay + 1500);
+        restoreTotal = restoreQueue.size();
+        h.postDelayed(this::restoreNext, 400);
+    }
+
+    private final java.util.ArrayDeque<String> restoreQueue = new java.util.ArrayDeque<>();
+    private String restoringPkg;
+    private int restoreTotal;
+    private final Runnable restoreTimeout = () -> {
+        Log.w(TAG, "restore 等太久，跳过 " + restoringPkg);
+        restoreNext();
+    };
+
+    private void restoreNext() {
+        h.removeCallbacks(restoreTimeout);
+        restoringPkg = null;
+        String pkg = glassesId == -1 ? null : restoreQueue.poll();
+        if (pkg == null) {
+            restoreQueue.clear();
+            if (restoring && glassesId != -1) {
+                lastEvent = "已恢复 " + restoreTotal + " 个窗口";
+                h.postDelayed(this::snapshot, 800);
+                h.removeCallbacks(riskCheck);
+                h.postDelayed(riskCheck, 1500);
+            }
+            restoring = false;
+            return;
+        }
+        restoringPkg = pkg;
+        launchOn(pkg, glassesId, null);
+        h.postDelayed(restoreTimeout, 8000);
+    }
+
+    /** ensureFullscreen 处理完某个包（全屏了 / 放弃 / 被盖住）：恢复中就接着开下一个 */
+    private void finishPkg(String pkg) {
+        if (pkg.equals(restoringPkg)) {
+            restoringPkg = null;
+            h.removeCallbacks(restoreTimeout);
+            h.postDelayed(this::restoreNext, 300);
+        }
     }
 
     private void launchOn(String pkg, int displayId, Rect bounds) {
@@ -807,7 +868,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         // 不用 setLaunchBounds：ColorOS 拔眼镜把窗口挪回手机时不清这个尺寸，App 会卡在 1920x1080 横屏（微信踩过）。靠无障碍点「最大化」铺满。
         try {
             startActivity(i, o.toBundle());
-            Log.i(TAG, "restore " + pkg + " " + bounds);
+            Log.i(TAG, "restore " + pkg);
         } catch (Exception e) {
             Log.e(TAG, "restore failed " + pkg, e);
         }
