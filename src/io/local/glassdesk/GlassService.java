@@ -419,7 +419,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     // ---------------- 「是否开始投屏？」弹窗：插的是 XREAL 就替你点「开始」 ----------------
     //  这个弹窗是安卓自己的（DisplayManager 标志 enable_waiting_confirmation_before_mirroring），
-    //  每次插外接屏都会弹，点之前外接屏是关着的。按钮先按 AOSP 的 view id 找，找不到再按文字。
+    //  每次插外接屏都会弹，点之前外接屏是关着的。按钮先按 AOSP 的 view id 找；ColorOS 用的是标题含「投屏」的
+    //  普通对话框，在这种窗口里取 android:id/button1（通用 id，所以只在标题匹配的窗口里用），最后才按文字。
     static final String CAST_OK_ID = "com.android.systemui:id/enable_display";
 
     private long lastCastClick = 0;
@@ -451,6 +452,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 CharSequence title = w.getTitle();
                 if (title == null || !title.toString().contains("投屏")) continue;
                 dialog = true;
+                // ColorOS 16.0.9 实测：标题「是否开始投屏？」的普通对话框，「开始」是 android:id/button1（2026-11-13）
+                List<AccessibilityNodeInfo> pos = root.findAccessibilityNodeInfosByViewId("android:id/button1");
+                if (pos != null && !pos.isEmpty()) { btn = pos.get(0); break; }
                 btn = findByText(root, "开始");
                 if (btn != null) { Log.i(TAG, "cast button by text, id=" + btn.getViewIdResourceName()); break; }
             }
