@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">插上 XREAL 眼镜时：手机黑屏、在眼镜上恢复上次的窗口、新开的 App 自动最大化。只读取眼镜那块屏的窗口信息，App 没有联网权限。</string>
+</resources>

@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.local.glassdesk"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35" />
+
+    <!-- 手机屏黑屏遮罩（APPLICATION_OVERLAY 在输入法下面，Typeless 键盘会盖在黑屏上，能直接语音输入） -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 主页显示 Wi-Fi/移动数据（只读网络状态，App 仍然没有联网权限） -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Shizuku：拔眼镜后用 shell 身份关掉卡在眼镜尺寸的任务 -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+
+    <!-- 恢复窗口时要能启动任意有桌面图标的 App -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:label="GlassDesk"
+        android:icon="@android:drawable/ic_menu_view"
+        android:allowBackup="false">
+
+        <!-- 不进多任务：用户在多任务里「清除」会强停 GlassDesk，系统随之关掉无障碍服务 -->
+        <activity
+            android:name=".MainActivity"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 眼镜上的分类启动器（三指轻点触控板回到这里） -->
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="false"
+            android:label="眼镜桌面"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:taskAffinity="io.local.glassdesk.launcher"
+            android:resizeableActivity="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="io.local.glassdesk.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
+
+        <service
+            android:name=".GlassService"
+            android:exported="true"
+            android:label="GlassDesk 眼镜桌面"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/a11y_config" />
+        </service>
+    </application>
+</manifest>

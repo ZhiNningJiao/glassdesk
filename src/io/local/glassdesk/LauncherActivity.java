@@ -1,0 +1,584 @@
+package io.local.glassdesk;
+
+import android.app.Activity;
+import android.app.ActivityOptions;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
+import android.widget.GridView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 眼镜上的分类启动器：左边是你手机桌面的文件夹（同步来的），右边是这个文件夹里的 App。
+ * 点 App → 在眼镜上铺满打开。三指轻点触控板回到这里。
+ */
+public class LauncherActivity extends Activity {
+    private static final int BG = 0xFF101318, SIDE = 0xFF171B22, SEL = 0xFF2A3240, TXT = 0xFFE6E9EF, DIM = 0xFF8A93A3;
+
+    static final class AppEntry {
+        String label;
+        ComponentName cn;
+        ResolveInfo ri;
+        Drawable icon;
+    }
+
+    private final Map<String, AppEntry> byLabel = new HashMap<>();
+    private final List<AppEntry> allApps = new ArrayList<>();
+    private final LinkedHashMap<String, List<AppEntry>> categories = new LinkedHashMap<>();
+    private String current;
+    static final String NOTIF = "通知";
+    static final String HOME = "主页";
+    private android.widget.FrameLayout mainArea;
+    private ScrollView dash;
+
+    private LinearLayout side;
+    private GridView grid;
+    private TextView footer, modeBtn;
+
+    private void updateModeBtn() {
+        GlassService s = GlassService.instance;
+        modeBtn.setText(s == null ? "光标模式：—" : (s.gyroMode() ? "光标：陀螺仪 · 点这里切到触控板" : "光标：触控板 · 点这里切到陀螺仪"));
+    }
+    private final List<AppEntry> shown = new ArrayList<>();
+    private final Handler h = new Handler(Looper.getMainLooper());
+
+    private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    static volatile LauncherActivity instance;
+
+    @Override protected void onDestroy() {
+        if (instance == this) instance = null;
+        super.onDestroy();
+    }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        instance = this;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setBackgroundColor(BG);
+        root.setPadding(0, dp(44), 0, 0);       // 让开 ColorOS 盖在上面的窗口标题栏（眼镜上约 56px）
+
+        LinearLayout sideCol = new LinearLayout(this);
+        sideCol.setOrientation(LinearLayout.VERTICAL);
+        sideCol.setBackgroundColor(SIDE);
+        ScrollView sideScroll = new ScrollView(this);
+        side = new LinearLayout(this);
+        side.setOrientation(LinearLayout.VERTICAL);
+        side.setPadding(dp(10), dp(16), dp(10), dp(10));
+        sideScroll.addView(side);
+        sideCol.addView(sideScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        footer = new TextView(this);
+        footer.setTextColor(DIM);
+        footer.setTextSize(12);
+        footer.setPadding(dp(16), dp(10), dp(16), dp(14));
+        footer.setOnClickListener(v -> startSync());
+        sideCol.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+        modeBtn = new TextView(this);
+        modeBtn.setTextColor(TXT);
+        modeBtn.setTextSize(14);
+        modeBtn.setPadding(dp(16), dp(12), dp(16), dp(12));
+        GradientDrawable mb = new GradientDrawable();
+        mb.setCornerRadius(dp(10));
+        mb.setColor(SEL);
+        modeBtn.setBackground(mb);
+        modeBtn.setOnClickListener(v -> {
+            GlassService s = GlassService.instance;
+            if (s != null) s.setGyroMode(!s.gyroMode());
+            updateModeBtn();
+        });
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+        mlp.setMargins(dp(10), 0, dp(10), dp(12));
+        sideCol.addView(modeBtn, mlp);
+        root.addView(sideCol, new LinearLayout.LayoutParams(dp(200), -1));
+
+        grid = new GridView(this);
+        grid.setColumnWidth(dp(104));
+        grid.setNumColumns(GridView.AUTO_FIT);
+        grid.setStretchMode(GridView.STRETCH_SPACING_UNIFORM);
+        grid.setVerticalSpacing(dp(14));
+        grid.setPadding(dp(24), dp(24), dp(24), dp(24));
+        grid.setClipToPadding(false);
+        grid.setSelector(new GradientDrawable());
+        grid.setAdapter(adapter);
+        grid.setOnItemClickListener((p, v, pos, id) -> {
+            if (NOTIF.equals(current)) {
+                GlassService s = GlassService.instance;
+                if (s != null && s.notifs != null && pos < Notifs.items.size()) s.notifs.open(Notifs.items.get(pos));
+                buildCategories();
+            } else {
+                launch(shown.get(pos));
+            }
+        });
+        mainArea = new android.widget.FrameLayout(this);
+        mainArea.addView(grid, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        dash = new ScrollView(this);
+        mainArea.addView(dash, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        root.addView(mainArea, new LinearLayout.LayoutParams(0, -1, 1));
+
+        setContentView(root);
+        loadApps();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        String want = getSharedPreferences("glassdesk", MODE_PRIVATE).getString("launcher_cat", null);
+        if (want != null) {
+            current = want;
+            getSharedPreferences("glassdesk", MODE_PRIVATE).edit().remove("launcher_cat").apply();
+        }
+        buildCategories();
+        updateModeBtn();
+        h.removeCallbacks(tick);
+        h.postDelayed(tick, 30000);
+    }
+
+    /** 桌面已经在最前面时，再「打开」只会走这里（比如顶部下滑要切到通知栏） */
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String want = getSharedPreferences("glassdesk", MODE_PRIVATE).getString("launcher_cat", null);
+        if (want != null) {
+            current = want;
+            getSharedPreferences("glassdesk", MODE_PRIVATE).edit().remove("launcher_cat").apply();
+        }
+        buildCategories();
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        h.removeCallbacks(tick);
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (HOME.equals(current)) buildDashboard();
+            h.postDelayed(this, 30000);
+        }
+    };
+
+    /** 这是眼镜的桌面：返回/边缘右滑不能把它关掉，最多回到主页 */
+    @Override public void onBackPressed() {
+        if (!HOME.equals(current)) { current = HOME; buildCategories(); }
+    }
+
+    // ---------------- 数据 ----------------
+
+    private static String norm(String s) { return s == null ? "" : s.replaceAll("\\s+", "").toLowerCase(Locale.ROOT); }
+
+    private void loadApps() {
+        PackageManager pm = getPackageManager();
+        Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        for (ResolveInfo ri : pm.queryIntentActivities(i, 0)) {
+            if (getPackageName().equals(ri.activityInfo.packageName)) continue;
+            AppEntry e = new AppEntry();
+            e.ri = ri;
+            e.label = String.valueOf(ri.loadLabel(pm));
+            e.cn = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
+            allApps.add(e);
+            byLabel.put(norm(e.label), e);
+        }
+        allApps.sort((a, c) -> a.label.compareToIgnoreCase(c.label));
+    }
+
+    private List<AppEntry> resolve(List<String> labels, Set<AppEntry> used) {
+        List<AppEntry> out = new ArrayList<>();
+        for (String l : labels) {
+            AppEntry e = byLabel.get(norm(l));
+            if (e != null && !out.contains(e)) { out.add(e); used.add(e); }
+        }
+        return out;
+    }
+
+    private void buildCategories() {
+        FolderSync.Data d = FolderSync.load(getSharedPreferences("glassdesk", MODE_PRIVATE));
+        categories.clear();
+        Set<AppEntry> used = new HashSet<>();
+        List<AppEntry> desk = resolve(new ArrayList<>(d.desktop), used);
+        LinkedHashMap<String, List<AppEntry>> folders = new LinkedHashMap<>();
+        for (Map.Entry<String, List<String>> f : d.folders.entrySet()) {
+            List<AppEntry> apps = resolve(f.getValue(), used);
+            if (!apps.isEmpty()) folders.put(f.getKey(), apps);
+        }
+        List<AppEntry> other = new ArrayList<>();
+        for (AppEntry e : allApps) if (!used.contains(e)) other.add(e);
+
+        categories.put(HOME, new ArrayList<>());           // 占位：主页单独渲染
+        categories.put(NOTIF, new ArrayList<>());          // 占位：通知栏单独渲染
+        categories.put("全部", allApps);
+        if (!desk.isEmpty()) categories.put("桌面", desk);
+        categories.putAll(folders);
+        if (!other.isEmpty() && !folders.isEmpty()) categories.put("未分类", other);
+        if (current == null || !categories.containsKey(current)) current = HOME;
+        lastFolders = folders;
+
+        side.removeAllViews();
+        for (Map.Entry<String, List<AppEntry>> c : categories.entrySet()) {
+            TextView t = new TextView(this);
+            int count = NOTIF.equals(c.getKey()) ? Notifs.unread() : c.getValue().size();
+            t.setText(HOME.equals(c.getKey()) ? "🏠 主页"
+                    : NOTIF.equals(c.getKey()) ? "🔔 通知" + (count > 0 ? "  " + count : "") : c.getKey() + "  " + count);
+            t.setTextSize(17);
+            t.setSingleLine(true);
+            t.setEllipsize(TextUtils.TruncateAt.END);
+            t.setTextColor(c.getKey().equals(current) ? 0xFFFFFFFF : DIM);
+            t.setPadding(dp(14), dp(12), dp(14), dp(12));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(10));
+            bg.setColor(c.getKey().equals(current) ? SEL : 0);
+            t.setBackground(bg);
+            String key = c.getKey();
+            t.setOnClickListener(v -> { current = key; buildCategories(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = dp(4);
+            side.addView(t, lp);
+        }
+        GlassService s = GlassService.instance;
+        String when = d.updated == 0 ? "从未同步" : new SimpleDateFormat("M/d HH:mm", Locale.CHINA).format(new Date(d.updated));
+        footer.setText((s != null && s.folders != null && s.folders.isSyncing())
+                ? s.folders.status : "文件夹：" + when + " · 点这里重新同步");
+
+        boolean home = HOME.equals(current);
+        dash.setVisibility(home ? View.VISIBLE : View.GONE);
+        grid.setVisibility(home ? View.GONE : View.VISIBLE);
+        if (home) buildDashboard();
+        shown.clear();
+        boolean notif = NOTIF.equals(current);
+        grid.setNumColumns(notif ? 1 : GridView.AUTO_FIT);
+        grid.setStretchMode(notif ? GridView.STRETCH_COLUMN_WIDTH : GridView.STRETCH_SPACING_UNIFORM);
+        grid.setColumnWidth(notif ? dp(600) : dp(104));
+        grid.setVerticalSpacing(dp(notif ? 6 : 14));
+        if (!notif) {
+            List<AppEntry> list = categories.get(current);
+            if (list != null) shown.addAll(list);
+        }
+        adapter.notifyDataSetChanged();
+    }
+
+    private void startSync() {
+        GlassService s = GlassService.instance;
+        if (s == null || s.folders == null) { footer.setText("无障碍服务没开，不能同步"); return; }
+        s.folders.sync();
+        pollSync();
+    }
+
+    private void pollSync() {
+        GlassService s = GlassService.instance;
+        if (s == null || s.folders == null) return;
+        footer.setText(s.folders.status);
+        if (s.folders.isSyncing()) h.postDelayed(this::pollSync, 700);
+        else buildCategories();
+    }
+
+    // ---------------- 打开 App ----------------
+
+    private void launch(AppEntry e) {
+        Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(e.cn)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        ActivityOptions o = ActivityOptions.makeBasic();
+        int did = getDisplay() == null ? 0 : getDisplay().getDisplayId();
+        o.setLaunchDisplayId(did);
+        Point p = new Point();
+        if (getDisplay() != null) getDisplay().getRealSize(p);
+        // 不用 setLaunchBounds：ColorOS 拔眼镜把窗口挪回手机时不清这个尺寸，App 会卡在 1920x1080 横屏（微信踩过）。靠无障碍点「最大化」铺满。
+        startActivity(i, o.toBundle());
+    }
+
+    // ---------------- 主页：时间/电量/网络 + 最近 + 通知 + 文件夹 ----------------
+
+    private LinkedHashMap<String, List<AppEntry>> lastFolders = new LinkedHashMap<>();
+
+    private TextView label(String text, float sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        return t;
+    }
+
+    private TextView section(String title) {
+        TextView t = label(title, 15, DIM);
+        t.setPadding(0, dp(22), 0, dp(10));
+        return t;
+    }
+
+    private String batteryText() {
+        Intent b = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (b == null) return "";
+        int lv = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+        int sc = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+        int st = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
+        boolean chg = st == android.os.BatteryManager.BATTERY_STATUS_CHARGING || st == android.os.BatteryManager.BATTERY_STATUS_FULL;
+        int pct = lv < 0 ? -1 : Math.round(lv * 100f / sc);
+        return (pct < 20 ? "🪫 " : "🔋 ") + pct + "%" + (chg ? " 充电中" : "");
+    }
+
+    private String netText() {
+        android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+        android.net.NetworkCapabilities nc;
+        try { nc = cm == null ? null : cm.getNetworkCapabilities(cm.getActiveNetwork()); } catch (Exception e) { return ""; }
+        if (nc == null) return "无网络";
+        String s = nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
+                : nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ? "移动数据" : "已联网";
+        if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) s += " · VPN";
+        return "📶 " + s;
+    }
+
+    private List<AppEntry> recentApps() {
+        List<AppEntry> out = new ArrayList<>();
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(getSharedPreferences("glassdesk", MODE_PRIVATE).getString("session", "[]"));
+            Map<String, AppEntry> byPkg = new HashMap<>();
+            for (AppEntry e : allApps) byPkg.put(e.cn.getPackageName(), e);
+            for (int i = arr.length() - 1; i >= 0 && out.size() < 10; i--) {
+                AppEntry e = byPkg.get(arr.getJSONObject(i).optString("pkg"));
+                if (e != null && !out.contains(e)) out.add(e);
+            }
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    private View appTile(AppEntry e, int iconDp) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setPadding(dp(6), dp(6), dp(6), dp(6));
+        ImageView iv = new ImageView(this);
+        if (e.icon == null) e.icon = e.ri.loadIcon(getPackageManager());
+        iv.setImageDrawable(e.icon);
+        cell.addView(iv, new LinearLayout.LayoutParams(dp(iconDp), dp(iconDp)));
+        TextView tv = label(e.label, 12, TXT);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(iconDp + 30), -2);
+        lp.topMargin = dp(4);
+        cell.addView(tv, lp);
+        cell.setOnClickListener(v -> launch(e));
+        return cell;
+    }
+
+    private View folderTile(String name, List<AppEntry> apps) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setPadding(dp(8), dp(8), dp(8), dp(8));
+        android.widget.GridLayout g = new android.widget.GridLayout(this);
+        g.setColumnCount(2);
+        g.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(SIDE);
+        g.setBackground(bg);
+        for (int i = 0; i < Math.min(4, apps.size()); i++) {
+            AppEntry e = apps.get(i);
+            if (e.icon == null) e.icon = e.ri.loadIcon(getPackageManager());
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(e.icon);
+            android.widget.GridLayout.LayoutParams lp = new android.widget.GridLayout.LayoutParams();
+            lp.width = dp(30);
+            lp.height = dp(30);
+            lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+            g.addView(iv, lp);
+        }
+        cell.addView(g, new LinearLayout.LayoutParams(dp(88), dp(88)));
+        TextView tv = label(name + " " + apps.size(), 13, TXT);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(110), -2);
+        lp.topMargin = dp(6);
+        cell.addView(tv, lp);
+        cell.setOnClickListener(v -> { current = name; buildCategories(); });
+        return cell;
+    }
+
+    private void buildDashboard() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(36), dp(24), dp(36), dp(36));
+
+        // 顶部：大时钟 + 日期 + 电量/网络/眼镜
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.BOTTOM);
+        android.widget.TextClock clock = new android.widget.TextClock(this);
+        clock.setFormat24Hour("HH:mm");
+        clock.setFormat12Hour("HH:mm");
+        clock.setTextSize(64);
+        clock.setTextColor(0xFFFFFFFF);
+        head.addView(clock);
+        LinearLayout meta = new LinearLayout(this);
+        meta.setOrientation(LinearLayout.VERTICAL);
+        meta.setPadding(dp(24), 0, 0, dp(10));
+        meta.addView(label(new SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(new Date()), 18, TXT));
+        meta.addView(label(batteryText() + "    " + netText() + "    XREAL 已连接", 15, DIM));
+        head.addView(meta);
+        col.addView(head);
+
+        // 最近在眼镜上用过的
+        List<AppEntry> rec = recentApps();
+        if (!rec.isEmpty()) {
+            col.addView(section("最近使用"));
+            LinearLayout row = new LinearLayout(this);
+            for (AppEntry e : rec) row.addView(appTile(e, 56));
+            android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(this);
+            hs.addView(row);
+            col.addView(hs);
+        }
+
+        // 通知（最多 3 条）
+        if (!Notifs.items.isEmpty()) {
+            int un = Notifs.unread();
+            col.addView(section("通知" + (un > 0 ? "（" + un + " 条未读）" : "")));
+            GlassService s = GlassService.instance;
+            for (int i = 0; i < Math.min(3, Notifs.items.size()); i++) {
+                Notifs.Item it = Notifs.items.get(i);
+                View r = notifRow(i, null);
+                r.setOnClickListener(v -> { if (s != null && s.notifs != null) s.notifs.open(it); buildCategories(); });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.bottomMargin = dp(6);
+                col.addView(r, lp);
+            }
+            TextView more = label("全部通知 →", 14, 0xFF7FB2FF);
+            more.setPadding(0, dp(4), 0, 0);
+            more.setOnClickListener(v -> { current = NOTIF; buildCategories(); });
+            col.addView(more);
+        }
+
+        // 文件夹（跟手机桌面一样的分类）
+        if (!lastFolders.isEmpty()) {
+            col.addView(section("文件夹"));
+            android.widget.GridLayout g = new android.widget.GridLayout(this);
+            g.setColumnCount(8);
+            for (Map.Entry<String, List<AppEntry>> f : lastFolders.entrySet()) g.addView(folderTile(f.getKey(), f.getValue()));
+            col.addView(g);
+        } else {
+            col.addView(section("还没同步手机桌面文件夹：点左下角「重新同步」"));
+        }
+        dash.removeAllViews();
+        dash.addView(col);
+    }
+
+    // ---------------- 通知行 ----------------
+
+    private View notifRow(int pos, View cv) {
+        LinearLayout row;
+        if (cv == null) {
+            row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(10), dp(14), dp(10));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(12));
+            bg.setColor(SIDE);
+            row.setBackground(bg);
+            ImageView iv = new ImageView(this);
+            row.addView(iv, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setPadding(dp(14), 0, 0, 0);
+            TextView t1 = new TextView(this);
+            t1.setTextSize(15);
+            t1.setSingleLine(true);
+            t1.setEllipsize(TextUtils.TruncateAt.END);
+            TextView t2 = new TextView(this);
+            t2.setTextColor(DIM);
+            t2.setTextSize(13);
+            t2.setMaxLines(2);
+            t2.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(t1);
+            col.addView(t2);
+            row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView t3 = new TextView(this);
+            t3.setTextColor(DIM);
+            t3.setTextSize(12);
+            row.addView(t3);
+            row.setTag(new Object[]{iv, t1, t2, t3});
+        } else {
+            row = (LinearLayout) cv;
+        }
+        Object[] tag = (Object[]) row.getTag();
+        Notifs.Item it = Notifs.items.get(pos);
+        GlassService s = GlassService.instance;
+        ((ImageView) tag[0]).setImageDrawable(s == null || s.notifs == null ? null : s.notifs.appIcon(it.pkg));
+        TextView t1 = (TextView) tag[1];
+        t1.setText(it.app + (TextUtils.isEmpty(it.title) ? "" : " · " + it.title));
+        t1.setTextColor(it.read ? DIM : TXT);
+        ((TextView) tag[2]).setText(it.text == null ? "" : it.text);
+        ((TextView) tag[3]).setText(new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(it.when)));
+        return row;
+    }
+
+    // ---------------- 网格 ----------------
+
+    private final BaseAdapter adapter = new BaseAdapter() {
+        @Override public int getCount() { return NOTIF.equals(current) ? Notifs.items.size() : shown.size(); }
+        @Override public int getViewTypeCount() { return 2; }
+        @Override public int getItemViewType(int i) { return NOTIF.equals(current) ? 1 : 0; }
+        @Override public Object getItem(int i) { return shown.get(i); }
+        @Override public long getItemId(int i) { return i; }
+
+        @Override public View getView(int pos, View cv, ViewGroup parent) {
+            if (NOTIF.equals(current)) return notifRow(pos, cv);
+            LinearLayout cell;
+            ImageView iv;
+            TextView tv;
+            if (cv == null) {
+                cell = new LinearLayout(LauncherActivity.this);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                cell.setPadding(dp(4), dp(8), dp(4), dp(8));
+                iv = new ImageView(LauncherActivity.this);
+                cell.addView(iv, new LinearLayout.LayoutParams(dp(60), dp(60)));
+                tv = new TextView(LauncherActivity.this);
+                tv.setTextColor(TXT);
+                tv.setTextSize(13);
+                tv.setGravity(Gravity.CENTER);
+                tv.setMaxLines(2);
+                tv.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(96), -2);
+                lp.topMargin = dp(6);
+                cell.addView(tv, lp);
+                cell.setTag(new Object[]{iv, tv});
+            } else {
+                cell = (LinearLayout) cv;
+            }
+            Object[] tag = (Object[]) cell.getTag();
+            iv = (ImageView) tag[0];
+            tv = (TextView) tag[1];
+            AppEntry e = shown.get(pos);
+            if (e.icon == null) e.icon = e.ri.loadIcon(getPackageManager());
+            iv.setImageDrawable(e.icon);
+            tv.setText(e.label);
+            return cell;
+        }
+    };
+}
