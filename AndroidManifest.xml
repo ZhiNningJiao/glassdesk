@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 眼镜模式的常驻通知（里面有「退出眼镜模式」）和「可能卡尺寸」的提醒 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 映射：微信这类 App 在手机上跑，把手机画面画到眼镜上（录屏类前台服务，授权由用户在系统框里点） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- 恢复窗口时要能启动任意有桌面图标的 App -->
     <queries>
@@ -47,6 +50,28 @@
             android:taskAffinity="io.local.glassdesk.launcher"
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- 映射：手机上的授权框、眼镜上的映射窗口、持有授权的前台服务 -->
+        <activity
+            android:name=".MirrorConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="io.local.glassdesk.consent"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity
+            android:name=".MirrorActivity"
+            android:exported="false"
+            android:label="手机映射"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:taskAffinity="io.local.glassdesk.mirror"
+            android:resizeableActivity="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|density"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <service
+            android:name=".MirrorService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <service
             android:name=".GlassService"

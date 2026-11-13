@@ -71,6 +71,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_RECENTS = "io.local.glassdesk.RECENTS";   // 通知里的「打开多任务」
     /** 调试：把任意外接演示屏当眼镜（配合 tools/glasses-sim.sh vplug），不盖黑屏。--ez on true|false */
     static final String ACTION_SIM = "io.local.glassdesk.SIM";
+    /** 调试：映射某个 App。--es pkg com.tencent.mm */
+    static final String ACTION_MIRROR = "io.local.glassdesk.MIRROR";
     static final String CHANNEL = "glasses";
     static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
 
@@ -121,6 +123,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
                 Log.i(TAG, lastEvent);
                 if (simGlasses()) scan();
+            } else if (ACTION_MIRROR.equals(a)) {
+                openMirrored(i.getStringExtra("pkg"), null);
             } else if (ACTION_EXIT.equals(a)) {
                 exitGlassesMode();
             } else if (ACTION_RECENTS.equals(a)) {
@@ -173,6 +177,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     /** 把某个 App 调到眼镜最前面（多任务卡片用） */
     void bringToFront(String pkg) {
         if (glassesId == -1) return;
+        if (isMirrorApp(pkg)) { openMirrored(pkg, null); return; }
         Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
         if (i == null) return;
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -214,6 +219,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_EXIT);
         f.addAction(ACTION_RECENTS);
         f.addAction(ACTION_SIM);
+        f.addAction(ACTION_MIRROR);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rx, f, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
@@ -319,6 +325,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     /** 退路：撤黑屏和横幅，停掉所有自动操作。眼镜上的窗口留着，重新插拔眼镜回到眼镜模式。 */
     void exitGlassesMode() {
         if (glassesId != -1) prefs().edit().putString("exited", plugKey(glassesId)).apply();
+        stopMirrorAll();
         hideBlackout();
         if (notifs != null) notifs.removeBanner();
         getSystemService(android.app.NotificationManager.class).cancel(NOTIF_MODE);
@@ -399,6 +406,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         restoring = false;
         fsInFlight.clear();
         fsDone.clear();
+        stopMirrorAll();
         hideBlackout();
         if (notifs != null) notifs.removeBanner();
         LauncherActivity la = LauncherActivity.instance;
@@ -839,7 +847,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         restoreQueue.clear();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
-            if (o != null && !o.optString("pkg").isEmpty()) restoreQueue.add(o.optString("pkg"));
+            String p = o == null ? "" : o.optString("pkg");
+            if (!p.isEmpty() && !isMirrorApp(p)) restoreQueue.add(p);     // 映射类 App 留在手机上，不挪到眼镜
         }
         restoreTotal = restoreQueue.size();
         h.postDelayed(this::restoreNext, 400);
@@ -920,6 +929,172 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
     }
 
+    // ---------------- 映射：微信这类 App 留在手机上跑，把手机画面映射到眼镜 ----------------
+    //  微信按手机主屏的 480 dpi 画界面，直接开在眼镜上会放大三倍；映射过去就是正常的手机样子。
+    //  映射期间手机「直接触摸」：撤黑屏和触控板，屏幕调到最暗但亮着，右上角一个「返回眼镜」。
+
+    static final Set<String> DEFAULT_MIRROR = java.util.Collections.singleton("com.tencent.mm");
+
+    Set<String> mirrorPkgs() { return prefs().getStringSet("mirror_pkgs", DEFAULT_MIRROR); }
+
+    boolean isMirrorApp(String pkg) { return pkg != null && mirrorPkgs().contains(pkg); }
+
+    private boolean directTouch = false;
+    private View dimView, backBtn;
+    private Runnable pendingPhoneLaunch;
+
+    /** 在手机上打开 pkg（或执行 launchOnPhone，比如通知的跳转），并把手机画面映射到眼镜 */
+    void openMirrored(String pkg, Runnable launchOnPhone) {
+        if (glassesId == -1 || exited()) return;
+        Runnable launch = launchOnPhone != null ? launchOnPhone : () -> launchOnPhone(pkg);
+        enterDirectTouch();
+        if (MirrorService.instance != null) {
+            launch.run();
+            showMirrorWindow();
+        } else {
+            pendingPhoneLaunch = launch;                 // 授权完再打开，免得被授权框盖住
+            try {
+                Intent i = new Intent(this, MirrorConsentActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ActivityOptions o = ActivityOptions.makeBasic();
+                o.setLaunchDisplayId(Display.DEFAULT_DISPLAY);
+                startActivity(i, o.toBundle());
+            } catch (Exception e) {
+                Log.w(TAG, "consent failed " + e);
+                backToGlasses();
+            }
+        }
+        lastEvent = "映射 " + pkg;
+        Log.i(TAG, lastEvent);
+    }
+
+    private void launchOnPhone(String pkg) {
+        Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (i == null) return;
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ActivityOptions o = ActivityOptions.makeBasic();
+        o.setLaunchDisplayId(Display.DEFAULT_DISPLAY);
+        try { startActivity(i, o.toBundle()); } catch (Exception e) { Log.w(TAG, "phone launch failed " + e); }
+    }
+
+    /** MirrorService 拿到授权 */
+    void onMirrorReady() {
+        h.post(() -> {
+            Runnable r = pendingPhoneLaunch;
+            pendingPhoneLaunch = null;
+            if (r != null) r.run();
+            if (directTouch) showMirrorWindow();
+        });
+    }
+
+    /** 用户在授权框里点了取消 */
+    void onMirrorDenied() {
+        h.post(() -> {
+            pendingPhoneLaunch = null;
+            lastEvent = "没有授权屏幕映射";
+            Log.i(TAG, lastEvent);
+            backToGlasses();
+        });
+    }
+
+    /** 映射被停掉（系统、用户在通知里停止，或拔眼镜） */
+    void onMirrorStopped() {
+        h.post(() -> { if (directTouch) backToGlasses(); });
+    }
+
+    private void showMirrorWindow() {
+        if (glassesId == -1) return;
+        try {
+            Intent i = new Intent(this, MirrorActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            ActivityOptions o = ActivityOptions.makeBasic();
+            o.setLaunchDisplayId(glassesId);
+            startActivity(i, o.toBundle());
+        } catch (Exception e) {
+            Log.w(TAG, "mirror window failed " + e);
+        }
+    }
+
+    /** 手机进入直接触摸：撤黑屏和触控板，屏幕最暗但亮着（触摸穿透给手机上的 App），右上角放「返回眼镜」 */
+    private void enterDirectTouch() {
+        if (directTouch) return;
+        directTouch = true;
+        hideBlackout();
+        if (!Settings.canDrawOverlays(this)) return;
+        Context wc = createDisplayContext(dm.getDisplay(Display.DEFAULT_DISPLAY))
+                .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null);
+        WindowManager wm = wc.getSystemService(WindowManager.class);
+        dimView = new View(wc);
+        WindowManager.LayoutParams dlp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSPARENT);
+        dlp.screenBrightness = 0.05f;
+        dlp.setTitle("GlassDeskDim");
+        TextView b = new TextView(wc);
+        b.setText("👓 返回眼镜");
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(13);
+        b.setPadding(28, 14, 28, 14);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(40);
+        bg.setColor(0xCC333333);
+        b.setBackground(bg);
+        b.setOnClickListener(v -> backToGlasses());
+        WindowManager.LayoutParams blp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        blp.gravity = Gravity.TOP | Gravity.END;
+        blp.x = 24;
+        blp.y = 150;
+        blp.setTitle("GlassDeskBack");
+        try {
+            wm.addView(dimView, dlp);
+            wm.addView(b, blp);
+            backBtn = b;
+            directWm = wm;
+        } catch (Exception e) {
+            Log.e(TAG, "direct touch overlay failed", e);
+        }
+    }
+
+    private WindowManager directWm;
+
+    private void leaveDirectTouch() {
+        directTouch = false;
+        if (directWm != null) {
+            try { if (dimView != null) directWm.removeView(dimView); } catch (Exception ignored) { }
+            try { if (backBtn != null) directWm.removeView(backBtn); } catch (Exception ignored) { }
+        }
+        dimView = null;
+        backBtn = null;
+        directWm = null;
+    }
+
+    /** 「返回眼镜」：关掉映射窗口（映射授权留着，下次不用再点），手机回到黑屏触控板 */
+    void backToGlasses() {
+        leaveDirectTouch();
+        MirrorActivity ma = MirrorActivity.instance;
+        if (ma != null) ma.finishAndRemoveTask();
+        if (glassesId != -1 && !exited() && !simGlasses()
+                && !plugKey(glassesId).equals(prefs().getString("black_off", ""))) {
+            showBlackout();
+        }
+    }
+
+    /** 拔眼镜 / 退出眼镜模式：映射整个停掉 */
+    private void stopMirrorAll() {
+        pendingPhoneLaunch = null;
+        leaveDirectTouch();
+        MirrorActivity ma = MirrorActivity.instance;
+        if (ma != null) ma.finishAndRemoveTask();
+        MirrorService m = MirrorService.instance;
+        if (m != null) m.stopMirror();
+    }
+
     // ---------------- 手机屏黑屏遮罩 ----------------
 
     void toggleBlackout() {
@@ -927,7 +1102,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     void showBlackout() {
-        if (black != null) return;
+        if (black != null || directTouch) return;
         if (!Settings.canDrawOverlays(this)) { lastEvent = "缺悬浮窗权限，没法黑屏"; return; }
         Display main = dm.getDisplay(Display.DEFAULT_DISPLAY);
         Context wc = createDisplayContext(main)

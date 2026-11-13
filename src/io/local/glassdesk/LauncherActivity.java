@@ -281,6 +281,11 @@ public class LauncherActivity extends Activity {
     // ---------------- 打开 App ----------------
 
     private void launch(AppEntry e) {
+        GlassService gs = GlassService.instance;
+        if (gs != null && gs.isMirrorApp(e.cn.getPackageName())) {   // 微信这类：留在手机上跑，映射到眼镜
+            gs.openMirrored(e.cn.getPackageName(), null);
+            return;
+        }
         Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(e.cn)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);

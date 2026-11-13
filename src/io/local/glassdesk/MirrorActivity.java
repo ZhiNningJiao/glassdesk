@@ -1,0 +1,91 @@
+package io.local.glassdesk;
+
+import android.app.Activity;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.os.Bundle;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+/**
+ * 眼镜上的映射窗口：手机形状、居中，实时显示手机画面（MirrorService 的虚拟屏画进这里的 Surface）。
+ * 在手机上直接操作；手机右上角的「返回眼镜」回到眼镜上的其他 App。
+ */
+public class MirrorActivity extends Activity implements SurfaceHolder.Callback, DisplayManager.DisplayListener {
+    static volatile MirrorActivity instance;
+
+    private SurfaceView sv;
+    private FrameLayout root;
+    private DisplayManager dm;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        instance = this;
+        dm = getSystemService(DisplayManager.class);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        sv = new SurfaceView(this);
+        sv.getHolder().addCallback(this);
+        root.addView(sv);
+        TextView hint = new TextView(this);
+        hint.setText("手机画面映射中 · 直接在手机上操作 · 手机右上角「返回眼镜」");
+        hint.setTextColor(0xFF666666);
+        hint.setTextSize(12);
+        root.addView(hint, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
+        setContentView(root);
+        dm.registerDisplayListener(this, null);
+        root.post(this::layoutMirror);
+    }
+
+    /** 按手机屏现在的方向和比例，在窗口里摆一个尽量大的同比例画面 */
+    private void layoutMirror() {
+        Rect win = getWindowManager().getCurrentWindowMetrics().getBounds();
+        int ww = root.getWidth() > 0 ? root.getWidth() : win.width();
+        int wh = root.getHeight() > 0 ? root.getHeight() : win.height();
+        Display phone = dm.getDisplay(Display.DEFAULT_DISPLAY);
+        Point p = new Point();
+        if (phone != null) phone.getRealSize(p); else p.set(1080, 2376);
+        if (ww <= 0 || wh <= 0 || p.x <= 0 || p.y <= 0) return;
+        float scale = Math.min(ww / (float) p.x, wh / (float) p.y);
+        int w = Math.round(p.x * scale), hgt = Math.round(p.y * scale);
+        w -= w % 2; hgt -= hgt % 2;
+        sv.getHolder().setFixedSize(w, hgt);
+        sv.setLayoutParams(new FrameLayout.LayoutParams(w, hgt, Gravity.CENTER));
+    }
+
+    @Override public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        root.post(this::layoutMirror);           // 被最大化、或眼镜分辨率变了
+    }
+
+    @Override public void onDisplayChanged(int id) {
+        if (id == Display.DEFAULT_DISPLAY) root.post(this::layoutMirror);   // 手机转横/转竖
+    }
+    @Override public void onDisplayAdded(int id) { }
+    @Override public void onDisplayRemoved(int id) { }
+
+    @Override public void surfaceCreated(SurfaceHolder holder) { }
+
+    @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int hgt) {
+        MirrorService m = MirrorService.instance;
+        if (m != null) m.attach(holder.getSurface(), w, hgt);
+    }
+
+    @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        MirrorService m = MirrorService.instance;
+        if (m != null) m.detach();
+    }
+
+    @Override protected void onDestroy() {
+        dm.unregisterDisplayListener(this);
+        if (instance == this) instance = null;
+        super.onDestroy();
+    }
+}

@@ -14,7 +14,44 @@ import android.widget.TextView;
 /** 状态页：权限是否齐、眼镜状态、上次窗口记录，加几个手动按钮。 */
 public class MainActivity extends Activity {
     private TextView status;
-    private Button setupBtn;
+    private Button setupBtn, mirrorBtn;
+
+    // ---------------- 映射到眼镜的 App ----------------
+    //  这些 App 在眼镜上画得不对（比如微信按手机的 480 dpi 画，放大三倍），改成留在手机上跑、把手机画面映射过去。
+
+    private java.util.Set<String> mirrorSet() {
+        return new java.util.HashSet<>(getSharedPreferences("glassdesk", MODE_PRIVATE)
+                .getStringSet("mirror_pkgs", GlassService.DEFAULT_MIRROR));
+    }
+
+    private String label(String pkg) {
+        try { return String.valueOf(getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(pkg, 0))); }
+        catch (Exception e) { return pkg; }
+    }
+
+    private void pickMirrorApps() {
+        android.content.pm.PackageManager pm = getPackageManager();
+        Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        java.util.TreeMap<String, String> apps = new java.util.TreeMap<>();      // 名字 → 包名，按名字排
+        for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
+            String pkg = ri.activityInfo.packageName;
+            if (!pkg.equals(getPackageName())) apps.put(String.valueOf(ri.loadLabel(pm)) + " ", pkg);
+        }
+        String[] names = apps.keySet().toArray(new String[0]);
+        String[] pkgs = apps.values().toArray(new String[0]);
+        java.util.Set<String> sel = mirrorSet();
+        boolean[] checked = new boolean[pkgs.length];
+        for (int i = 0; i < pkgs.length; i++) checked[i] = sel.contains(pkgs[i]);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("映射到眼镜的 App（在手机上运行）")
+                .setMultiChoiceItems(names, checked, (d, i, on) -> { if (on) sel.add(pkgs[i]); else sel.remove(pkgs[i]); })
+                .setPositiveButton("保存", (d, w) -> {
+                    getSharedPreferences("glassdesk", MODE_PRIVATE).edit().putStringSet("mirror_pkgs", sel).apply();
+                    refresh();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
 
     // ---------------- 一键设置向导 ----------------
     //  安卓不让 App 自己打开无障碍/悬浮窗/通知，只能把用户送到对应页面拨开关。
@@ -81,6 +118,7 @@ public class MainActivity extends Activity {
         col.addView(status);
 
         setupBtn = addButton(col, "", this::runWizard);
+        mirrorBtn = addButton(col, "", this::pickMirrorApps);
         addButton(col, "退出眼镜模式（撤黑屏、停掉自动操作，重新插拔眼镜恢复）", () -> {
             GlassService s = GlassService.instance;
             if (s != null) s.exitGlassesMode();
@@ -143,6 +181,9 @@ public class MainActivity extends Activity {
         setupBtn.setText(missing.isEmpty() ? "✅ 权限都已就绪"
                 : "一键设置：还差 " + String.join("、", missing) + "（每页拨一个开关、按返回，自动跳下一项）");
         setupBtn.setEnabled(!missing.isEmpty());
+        StringBuilder mm = new StringBuilder();
+        for (String p : mirrorSet()) { if (mm.length() > 0) mm.append("、"); mm.append(label(p)); }
+        mirrorBtn.setText("映射到眼镜的 App：" + (mm.length() == 0 ? "无" : mm) + "（点此修改）");
         GlassService s = GlassService.instance;
         StringBuilder sb = new StringBuilder("GlassDesk\n\n");
         sb.append("无障碍服务：").append(s != null ? "✅ 运行中" : a11yOk() ? "⏳ 已开启，等系统连上" : "❌ 未开启").append('\n');

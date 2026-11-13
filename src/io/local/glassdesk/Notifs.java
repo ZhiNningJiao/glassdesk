@@ -98,6 +98,23 @@ final class Notifs {
         svc.onNotifsChanged();
     }
 
+    /** 在指定屏上打开通知的跳转（失败就打开 App 首页） */
+    private void openOn(Item it, int did) {
+        ActivityOptions o = ActivityOptions.makeBasic();
+        o.setLaunchDisplayId(did);
+        o.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+        try {
+            if (it.intent != null) { it.intent.send(svc, 0, null, null, null, null, o.toBundle()); return; }
+        } catch (Exception e) {
+            Log.w(TAG, "contentIntent failed " + e);
+        }
+        Intent li = svc.getPackageManager().getLaunchIntentForPackage(it.pkg);
+        if (li != null) {
+            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { svc.startActivity(li, o.toBundle()); } catch (Exception e) { Log.w(TAG, "launch failed " + e); }
+        }
+    }
+
     private static String str(CharSequence c) { return c == null ? null : c.toString().trim(); }
 
     private String appLabel(String pkg) {
@@ -118,6 +135,12 @@ final class Notifs {
     /** 在眼镜上打开这条通知：优先发通知自带的 PendingIntent，没有就打开对应 App */
     void open(Item it) {
         it.read = true;
+        if (svc.isMirrorApp(it.pkg)) {               // 微信这类：在手机上打开这条通知，再映射到眼镜
+            svc.openMirrored(it.pkg, () -> openOn(it, android.view.Display.DEFAULT_DISPLAY));
+            removeBanner();
+            svc.onNotifsChanged();
+            return;
+        }
         int did = svc.glassesId();
         ActivityOptions o = ActivityOptions.makeBasic();
         if (did != -1) {
