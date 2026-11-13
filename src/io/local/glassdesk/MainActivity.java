@@ -14,6 +14,60 @@ import android.widget.TextView;
 /** 状态页：权限是否齐、眼镜状态、上次窗口记录，加几个手动按钮。 */
 public class MainActivity extends Activity {
     private TextView status;
+    private Button setupBtn;
+
+    // ---------------- 一键设置向导 ----------------
+    //  安卓不让 App 自己打开无障碍/悬浮窗/通知，只能把用户送到对应页面拨开关。
+    //  向导按顺序打开缺的那一项；用户拨完按返回，onResume 自动接着打开下一项。
+    //  某一项回来时还是没开（用户不想开），向导就停下，不反复弹。
+
+    private static final int STEP_NONE = 0, STEP_NOTIF = 1, STEP_OVERLAY = 2, STEP_A11Y = 3;
+    private int wizardStep = STEP_NONE;
+
+    private boolean notifOk() {
+        return checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+    private boolean overlayOk() { return Settings.canDrawOverlays(this); }
+    private boolean a11yOk() {
+        String s = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        return s != null && s.contains(getPackageName() + "/");
+    }
+    private boolean stepOk(int step) {
+        return step == STEP_NOTIF ? notifOk() : step == STEP_OVERLAY ? overlayOk() : step == STEP_A11Y ? a11yOk() : true;
+    }
+
+    /** 打开下一项还没开的；全开了就收尾 */
+    private void runWizard() {
+        if (!notifOk()) {
+            wizardStep = STEP_NOTIF;
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+        } else if (!overlayOk()) {
+            wizardStep = STEP_OVERLAY;
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+        } else if (!a11yOk()) {
+            wizardStep = STEP_A11Y;
+            // 自己的无障碍服务可以直接打开它那一页（别人的不行）；不认就退回无障碍总列表
+            Intent i = new Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+                    .putExtra(Intent.EXTRA_COMPONENT_NAME,
+                            new android.content.ComponentName(this, GlassService.class).flattenToString());
+            try { startActivity(i); } catch (Exception e) { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+        } else {
+            wizardStep = STEP_NONE;
+        }
+        refresh();
+    }
+
+    /** 从某一项的页面/弹框回来：开好了就接着下一项，没开就停 */
+    private void wizardReturned() {
+        if (wizardStep == STEP_NONE) return;
+        if (stepOk(wizardStep)) runWizard(); else { wizardStep = STEP_NONE; refresh(); }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        wizardReturned();
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -26,11 +80,17 @@ public class MainActivity extends Activity {
         status.setTextSize(15);
         col.addView(status);
 
-        addButton(col, "1. 打开无障碍设置（开启 GlassDesk）",
-                () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        addButton(col, "2. 授予悬浮窗权限（黑屏用）",
-                () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:" + getPackageName()))));
+        setupBtn = addButton(col, "", this::runWizard);
+        addButton(col, "退出眼镜模式（撤黑屏、停掉自动操作，重新插拔眼镜恢复）", () -> {
+            GlassService s = GlassService.instance;
+            if (s != null) s.exitGlassesMode();
+            refresh();
+        });
+        addButton(col, "重新进入眼镜模式", () -> {
+            GlassService s = GlassService.instance;
+            if (s != null) s.reenterGlassesMode();
+            refresh();
+        });
         addButton(col, "在眼镜上恢复上次的窗口", () -> {
             GlassService s = GlassService.instance;
             if (s != null && s.glassesId() != -1) s.restore(s.glassesId());
@@ -46,14 +106,9 @@ public class MainActivity extends Activity {
             if (s != null) s.setGyroMode(!s.gyroMode());
             refresh();
         });
-        addButton(col, "授权 Shizuku（拔眼镜自动修窗口用）", () -> { Shell.requestPermission(); refresh(); });
-        addButton(col, "同步桌面文件夹（眼镜启动器分类用）", () -> {
-            GlassService s = GlassService.instance;
-            if (s != null && s.folders != null) s.folders.sync();
-        });
         addButton(col, "清空窗口记录", () -> {
             getSharedPreferences("glassdesk", MODE_PRIVATE).edit()
-                    .remove("session").remove("handled").apply();
+                    .remove("session").apply();
             refresh();
         });
         addButton(col, "刷新", this::refresh);
@@ -63,28 +118,39 @@ public class MainActivity extends Activity {
         setContentView(sv);
     }
 
-    private void addButton(LinearLayout col, String label, Runnable r) {
+    private Button addButton(LinearLayout col, String label, Runnable r) {
         Button btn = new Button(this);
         btn.setText(label);
         btn.setAllCaps(false);
         btn.setOnClickListener(v -> r.run());
         col.addView(btn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        return btn;
     }
 
     @Override protected void onResume() {
         super.onResume();
         refresh();
+        // 通知权限是弹框，结果走 onRequestPermissionsResult；设置页回来走这里
+        if (wizardStep == STEP_OVERLAY || wizardStep == STEP_A11Y) wizardReturned();
     }
 
     private void refresh() {
+        java.util.List<String> missing = new java.util.ArrayList<>();
+        if (!notifOk()) missing.add("通知");
+        if (!overlayOk()) missing.add("悬浮窗");
+        if (!a11yOk()) missing.add("无障碍");
+        setupBtn.setText(missing.isEmpty() ? "✅ 权限都已就绪"
+                : "一键设置：还差 " + String.join("、", missing) + "（每页拨一个开关、按返回，自动跳下一项）");
+        setupBtn.setEnabled(!missing.isEmpty());
         GlassService s = GlassService.instance;
         StringBuilder sb = new StringBuilder("GlassDesk\n\n");
-        sb.append("无障碍服务：").append(s != null ? "✅ 运行中" : "❌ 未开启").append('\n');
-        sb.append("悬浮窗权限：").append(Settings.canDrawOverlays(this) ? "✅" : "❌").append('\n');
-        sb.append("Shizuku：").append(Shell.status()).append('\n');
+        sb.append("无障碍服务：").append(s != null ? "✅ 运行中" : a11yOk() ? "⏳ 已开启，等系统连上" : "❌ 未开启").append('\n');
+        sb.append("悬浮窗权限：").append(overlayOk() ? "✅" : "❌").append('\n');
+        sb.append("通知权限：").append(notifOk() ? "✅" : "❌").append('\n');
         if (s != null) {
-            sb.append("眼镜：").append(s.glassesId() == -1 ? "未连接" : "display " + s.glassesId()).append('\n');
+            sb.append("眼镜：").append(s.glassesId() == -1 ? "未连接" : "display " + s.glassesId()
+                    + (s.exited() ? "（已退出眼镜模式）" : "")).append('\n');
             sb.append("黑屏：").append(s.blackoutOn() ? "开" : "关").append('\n');
             sb.append("最近：").append(s.lastEvent).append('\n');
         }

@@ -8,6 +8,7 @@
 #   PLATFORM          编译用的 android.jar 版本（默认 android-36）
 #   GLASSDESK_SERIAL  install 时的 adb 序列号（不设就要求只连着一台设备）
 set -euo pipefail
+shopt -s nullglob          # libs/ 里没有 jar 时 libs/*.jar 展开成空
 cd "$(dirname "$0")"
 
 case "$(uname -s)" in

@@ -99,7 +99,6 @@ public class LauncherActivity extends Activity {
         footer.setTextColor(DIM);
         footer.setTextSize(12);
         footer.setPadding(dp(16), dp(10), dp(16), dp(14));
-        footer.setOnClickListener(v -> startSync());
         sideCol.addView(footer, new LinearLayout.LayoutParams(-1, -2));
         modeBtn = new TextView(this);
         modeBtn.setTextColor(TXT);
@@ -259,10 +258,8 @@ public class LauncherActivity extends Activity {
             lp.bottomMargin = dp(4);
             side.addView(t, lp);
         }
-        GlassService s = GlassService.instance;
-        String when = d.updated == 0 ? "从未同步" : new SimpleDateFormat("M/d HH:mm", Locale.CHINA).format(new Date(d.updated));
-        footer.setText((s != null && s.folders != null && s.folders.isSyncing())
-                ? s.folders.status : "文件夹：" + when + " · 点这里重新同步");
+        String when = d.updated == 0 ? "还没读到" : new SimpleDateFormat("M/d HH:mm", Locale.CHINA).format(new Date(d.updated));
+        footer.setText("文件夹：" + when + " 更新\n在手机上打开文件夹就会同步");
 
         boolean home = HOME.equals(current);
         dash.setVisibility(home ? View.VISIBLE : View.GONE);
@@ -279,21 +276,6 @@ public class LauncherActivity extends Activity {
             if (list != null) shown.addAll(list);
         }
         adapter.notifyDataSetChanged();
-    }
-
-    private void startSync() {
-        GlassService s = GlassService.instance;
-        if (s == null || s.folders == null) { footer.setText("无障碍服务没开，不能同步"); return; }
-        s.folders.sync();
-        pollSync();
-    }
-
-    private void pollSync() {
-        GlassService s = GlassService.instance;
-        if (s == null || s.folders == null) return;
-        footer.setText(s.folders.status);
-        if (s.folders.isSyncing()) h.postDelayed(this::pollSync, 700);
-        else buildCategories();
     }
 
     // ---------------- 打开 App ----------------

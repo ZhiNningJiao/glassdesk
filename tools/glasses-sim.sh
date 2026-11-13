@@ -9,7 +9,7 @@
 #   open <pkg/activity> [displayId]  在眼镜屏（或指定屏）上打开 App（不指定尺寸，交给系统）
 #   tasks [包名...]        列出任务：taskId 显示屏 窗口模式 尺寸 包名
 #   shot <文件.png>        截眼镜画面
-#   vplug / vunplug        不插眼镜时用：开/关一块 1920x1080 的「模拟辅助显示屏」
+#   vplug [dpi] / vunplug  不插眼镜时用：开/关一块 1920x1080 的「模拟辅助显示屏」（默认 213 dpi，和眼镜一样）
 #                          （开发者选项同名功能）。删掉它和拔眼镜一样会把窗口挪回手机，
 #                          小窗同样会卡尺寸。手机息屏或锁屏时它不出画面、点不了。
 # 环境变量: GLASSDESK_SERIAL（adb 序列号，例如 192.0.2.10:5555）
@@ -59,9 +59,18 @@ case "$cmd" in
   shot)
     a exec-out screencap -p -d "$(phys_id)" > "$1" && echo "已保存 $1" ;;
   vplug)
-    a shell settings put global overlay_display_devices 1920x1080/213; sleep 3
+    a shell settings put global overlay_display_devices "1920x1080/${1:-213}"; sleep 3
     a shell dumpsys window displays | grep -oE 'mDisplayId=[0-9]+' | grep -v '=0$' | sed 's/mDisplayId=/模拟屏 displayId=/' ;;
   vunplug)
     a shell settings put global overlay_display_devices null; sleep 2; echo "模拟屏已删除" ;;
+  fix-legacy)
+    # 旧版 GlassDesk 用 setLaunchBounds(1920x1080) 开过的 App，系统记住了「占满整屏的小窗」这个尺寸；
+    # 这种小窗的标题栏也横跨整屏，GlassDesk 认不出来。把它的小窗尺寸改回默认大小，系统就忘了那个尺寸。
+    id=${1:-$(logical_id)}
+    a shell dumpsys activity activities | awk -v d="#$id" '
+      /^Display #/ { cur=$2 }
+      cur==d && /^  \* Task\{.*mode=freeform/ { match($0, /#[0-9]+/); t=substr($0, RSTART+1, RLENGTH-1); want=1; next }
+      want && /^    mBounds=Rect\(0, 0 - / { print t } { if ($0 !~ /^  \* Task/ && want && /^    mBounds/) want=0 }' |
+    while read -r t; do a shell am task resize "$t" 36 36 1790 1023 && echo "task $t 的小窗尺寸改成默认大小"; done ;;
   *) sed -n '2,13p' "$0"; exit 2 ;;
 esac
