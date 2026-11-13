@@ -87,8 +87,11 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     /** 正在被 ensureFullscreen 处理的窗口 id */
     private final Set<Integer> fsInFlight = new HashSet<>();
-    /** 已经确认是干净全屏（或点了 3 次放弃）的窗口 id；没进这里的窗口每次露出来都会再处理 */
-    private final Set<Integer> fsDone = new HashSet<>();
+    /**
+     * 已经确认是干净全屏（或点了 3 次放弃）的窗口 id → 当时的窗口尺寸。
+     * 没进这里、或尺寸变了（用户点了还原、拖了窗口）的窗口，每次露出来都会再处理。
+     */
+    private final Map<Integer, Rect> fsDone = new HashMap<>();
     /** 眼镜上「不是干净全屏」的 App：拔出时它们会卡尺寸，要提醒 */
     private final Set<String> atRisk = new java.util.LinkedHashSet<>();
 
@@ -529,11 +532,12 @@ public class GlassService extends AccessibilityService implements DisplayManager
         // 无障碍只报看得见的窗口：被盖住的这次处理不了，等它重新露出来时还会走到这里
         for (AccessibilityWindowInfo w : wins) {
             int wid = w.getId();
-            if (fsDone.contains(wid) || fsInFlight.contains(wid)) continue;
+            if (fsInFlight.contains(wid) || isDone(w)) continue;
             String pkg = pkgOf(w);
             if (pkg == null) continue;
             if (!isUserApp(pkg) && !pkg.equals(getPackageName())) continue;
             fsInFlight.add(wid);
+            Log.d(TAG, "new window " + pkg + " win=" + wid);
             h.postDelayed(() -> ensureFullscreen(wid, pkg, 0, 0), 700);
         }
         if (!restoring) {
@@ -548,6 +552,15 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (glassesId == -1) return null;
         SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
         return all.get(glassesId);
+    }
+
+    /** 这个窗口确认过全屏、而且尺寸没变 */
+    private boolean isDone(AccessibilityWindowInfo w) {
+        Rect done = fsDone.get(w.getId());
+        if (done == null) return false;
+        Rect now = new Rect();
+        w.getBoundsInScreen(now);
+        return done.equals(now);
     }
 
     private AccessibilityWindowInfo windowById(int id) {
@@ -629,7 +642,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
      *  小窗 → 点 1 次；从手机挪过来的「全屏 + 旧尺寸」→ 点 2 次（先变小窗，再全屏时系统清掉旧尺寸）。
      * 用注入的真实点击（无障碍 ACTION_CLICK 点不动「还原」），所以每次点之前都确认它是眼镜上最上层的
      * App 窗口——否则这一下可能落到刚盖上来的别的 App 上。
-     * 标题栏按钮没有描述文字，分不出此刻是「最大化」还是「还原」，只能看标题栏宽度。
+     * 标题栏按钮没有描述文字、两种状态下无障碍属性完全一样，分不出此刻是「最大化」还是「还原」，只能看标题栏宽度。
+     * 盲区：占满整屏的小窗（标题栏也横跨整屏）。新开的小窗默认不会占满，只有旧版用 setLaunchBounds(1920x1080)
+     * 打开过的 App 被系统记住了这个尺寸——这种要一次性用 am task resize 把小窗尺寸改小，见 tools/glasses-sim.sh fix-legacy。
      */
     private void ensureFullscreen(int windowId, String pkg, int clicks, int attempt) {
         if (glassesId == -1 || exited()) { fsInFlight.remove(windowId); return; }
@@ -642,9 +657,11 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Rect wb = new Rect();
         app.getBoundsInScreen(wb);
         Caption c = captionFor(wb);
+        Log.d(TAG, "fs? " + pkg + " win=" + windowId + " " + wb.toShortString() + " caption="
+                + (c == null ? "null" : c.bounds.toShortString()) + " top=" + topAppPkg() + " clicks=" + clicks + " try=" + attempt);
         if (c != null && c.spansDisplay(fullRect())) {
             if (clicks > 0) { lastEvent = "已全屏 " + pkg + "（点了 " + clicks + " 次）"; Log.i(TAG, lastEvent); }
-            fsDone.add(windowId);
+            fsDone.put(windowId, wb);
             fsInFlight.remove(windowId);
             atRisk.remove(pkg);
             finishPkg(pkg);
@@ -654,7 +671,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
             if (attempt < 8) {
                 h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks, attempt + 1), 500);
             } else {
-                Log.w(TAG, pkg + (c == null ? " 没找到标题栏 " : " 一直不在最上层 ") + wb.toShortString());
+                Log.w(TAG, pkg + (c == null ? " 没找到标题栏 " : " 一直不在最上层（最上层是 " + topAppPkg() + "）")
+                        + wb.toShortString());
                 fsInFlight.remove(windowId);
                 finishPkg(pkg);
             }
@@ -663,7 +681,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (clicks >= 3) {
             lastEvent = pkg + " 点了 3 次还不是全屏";
             Log.w(TAG, lastEvent);
-            fsDone.add(windowId);
+            fsDone.put(windowId, wb);
             fsInFlight.remove(windowId);
             finishPkg(pkg);
             return;
@@ -693,18 +711,20 @@ public class GlassService extends AccessibilityService implements DisplayManager
         atRisk.addAll(risky);
     }
 
-    /** pkg 是不是眼镜上最上层的 App 窗口 */
-    private boolean isTopApp(String pkg) {
+    /** 眼镜上最上层的 App 窗口属于哪个包（标题栏是 SystemUI 的应用窗口、层级最高，不算） */
+    private String topAppPkg() {
         List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return false;
+        if (wins == null) return null;
         AccessibilityWindowInfo top = null;
         for (AccessibilityWindowInfo w : wins) {
             if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || pkgOf(w) == null) continue;
-            if (pkgOf(w).startsWith("com.android.systemui")) continue;   // 窗口标题栏也是 SystemUI 的应用窗口，层级最高，不算
+            if (pkgOf(w).startsWith("com.android.systemui")) continue;
             if (top == null || w.getLayer() > top.getLayer()) top = w;
         }
-        return top != null && pkg.equals(pkgOf(top));
+        return top == null ? null : pkgOf(top);
     }
+
+    private boolean isTopApp(String pkg) { return pkg.equals(topAppPkg()); }
 
     private boolean tapGlasses(float x, float y) {
         android.graphics.Path p = new android.graphics.Path();
@@ -846,7 +866,29 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
         restoringPkg = pkg;
         launchOn(pkg, glassesId, null);
-        h.postDelayed(restoreTimeout, 8000);
+        h.postDelayed(restoreTimeout, 10000);
+        h.postDelayed(() -> pollRestoreTarget(pkg, 0), 700);
+    }
+
+    /** 恢复时主动去眼镜上找刚打开的 App 窗口，不靠窗口事件：已经全屏的直接下一个，没全屏的马上处理 */
+    private void pollRestoreTarget(String pkg, int n) {
+        if (!pkg.equals(restoringPkg)) return;
+        AccessibilityWindowInfo w = visibleWindowOf(pkg);
+        if (w != null) {
+            int id = w.getId();
+            if (isDone(w)) { finishPkg(pkg); return; }
+            if (!fsInFlight.contains(id)) { fsInFlight.add(id); ensureFullscreen(id, pkg, 0, 0); }
+            return;                                  // 正在处理的，处理完会调 finishPkg
+        }
+        if (n < 12) h.postDelayed(() -> pollRestoreTarget(pkg, n + 1), 700);
+        else Log.w(TAG, "restore 没在眼镜上看到 " + pkg + " 的窗口，最上层是 " + topAppPkg());
+    }
+
+    private AccessibilityWindowInfo visibleWindowOf(String pkg) {
+        List<AccessibilityWindowInfo> wins = glassesWindows();
+        if (wins == null) return null;
+        for (AccessibilityWindowInfo w : wins) if (pkg.equals(pkgOf(w))) return w;
+        return null;
     }
 
     /** ensureFullscreen 处理完某个包（全屏了 / 放弃 / 被盖住）：恢复中就接着开下一个 */
@@ -981,6 +1023,12 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 .append(" text=").append(n.getText())
                 .append(" desc=").append(n.getContentDescription())
                 .append(n.isClickable() ? " CLICK" : "")
+                .append(n.isSelected() ? " SELECTED" : "")
+                .append(n.isChecked() ? " CHECKED" : "")
+                .append(n.getStateDescription() != null ? " state=" + n.getStateDescription() : "")
+                .append(n.getTooltipText() != null ? " tip=" + n.getTooltipText() : "")
+                .append(n.getHintText() != null ? " hint=" + n.getHintText() : "")
+                .append(n.getActionList().size() > 1 ? " actions=" + n.getActionList().size() : "")
                 .append(' ').append(b.toShortString()).append('\n');
         for (int i = 0; i < n.getChildCount(); i++) dumpNode(n.getChild(i), sb, depth + 1);
     }

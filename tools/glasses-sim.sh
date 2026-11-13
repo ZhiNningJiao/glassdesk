@@ -63,5 +63,14 @@ case "$cmd" in
     a shell dumpsys window displays | grep -oE 'mDisplayId=[0-9]+' | grep -v '=0$' | sed 's/mDisplayId=/模拟屏 displayId=/' ;;
   vunplug)
     a shell settings put global overlay_display_devices null; sleep 2; echo "模拟屏已删除" ;;
+  fix-legacy)
+    # 旧版 GlassDesk 用 setLaunchBounds(1920x1080) 开过的 App，系统记住了「占满整屏的小窗」这个尺寸；
+    # 这种小窗的标题栏也横跨整屏，GlassDesk 认不出来。把它的小窗尺寸改回默认大小，系统就忘了那个尺寸。
+    id=${1:-$(logical_id)}
+    a shell dumpsys activity activities | awk -v d="#$id" '
+      /^Display #/ { cur=$2 }
+      cur==d && /^  \* Task\{.*mode=freeform/ { match($0, /#[0-9]+/); t=substr($0, RSTART+1, RLENGTH-1); want=1; next }
+      want && /^    mBounds=Rect\(0, 0 - / { print t } { if ($0 !~ /^  \* Task/ && want && /^    mBounds/) want=0 }' |
+    while read -r t; do a shell am task resize "$t" 36 36 1790 1023 && echo "task $t 的小窗尺寸改成默认大小"; done ;;
   *) sed -n '2,13p' "$0"; exit 2 ;;
 esac
