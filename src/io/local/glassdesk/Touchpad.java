@@ -298,7 +298,7 @@ final class Touchpad {
     //  放在窗口标题栏正中（那里本来是空的拖动区），用光标点：左半切模式，右半打开通知
 
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell;
+    private android.widget.TextView pillMode, pillBell, pillPhone;
     private WindowManager pillWm;
 
     private void showPill(Display d) {
@@ -322,7 +322,15 @@ final class Touchpad {
             pillBell.setTextSize(13);
             pillBell.setPadding(ph, pv, ph, pv);
             pillBell.setOnClickListener(v -> svc.openLauncherOn("通知"));
+            // 切到「手滑」：把手机现在的画面映射到眼镜，直接在手机上操作
+            pillPhone = new android.widget.TextView(wc);
+            pillPhone.setTextColor(Color.WHITE);
+            pillPhone.setTextSize(13);
+            pillPhone.setPadding(ph, pv, ph, pv);
+            pillPhone.setText("📱 手机");
+            pillPhone.setOnClickListener(v -> svc.openMirrored(null, null));
             pill.addView(pillMode);
+            pill.addView(pillPhone);
             pill.addView(pillBell);
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,

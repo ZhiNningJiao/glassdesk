@@ -35,7 +35,7 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback, 
         sv.getHolder().addCallback(this);
         root.addView(sv);
         TextView hint = new TextView(this);
-        hint.setText("手机画面映射中 · 直接在手机上操作 · 手机右上角「返回眼镜」");
+        hint.setText("手机画面映射中 · 直接在手机上操作 · 点手机上的 👓 悬浮球切换 App 或回到眼镜");
         hint.setTextColor(0xFF666666);
         hint.setTextSize(12);
         root.addView(hint, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));

@@ -73,6 +73,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_SIM = "io.local.glassdesk.SIM";
     /** 调试：映射某个 App。--es pkg com.tencent.mm */
     static final String ACTION_MIRROR = "io.local.glassdesk.MIRROR";
+    /** 调试：挪映射工具条。--ei x --ei y（左上角为原点，手机像素） */
+    static final String ACTION_BAR = "io.local.glassdesk.BAR";
     static final String CHANNEL = "glasses";
     static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
 
@@ -123,6 +125,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
                 Log.i(TAG, lastEvent);
                 if (simGlasses()) scan();
+            } else if (ACTION_BAR.equals(a)) {
+                moveMirrorBar(i.getIntExtra("x", 0), i.getIntExtra("y", 0));
             } else if (ACTION_MIRROR.equals(a)) {
                 openMirrored(i.getStringExtra("pkg"), null);
             } else if (ACTION_EXIT.equals(a)) {
@@ -220,6 +224,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_RECENTS);
         f.addAction(ACTION_SIM);
         f.addAction(ACTION_MIRROR);
+        f.addAction(ACTION_BAR);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rx, f, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
@@ -933,7 +938,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
     //  微信按手机主屏的 480 dpi 画界面，直接开在眼镜上会放大三倍；映射过去就是正常的手机样子。
     //  映射期间手机「直接触摸」：撤黑屏和触控板，屏幕调到最暗但亮着，右上角一个「返回眼镜」。
 
-    static final Set<String> DEFAULT_MIRROR = java.util.Collections.singleton("com.tencent.mm");
+    /** 默认映射名单：微信（在眼镜上画得太大）、抖音（在手机上直接划最顺手，眼镜上还会开透明浮层挡住 GlassDesk） */
+    static final Set<String> DEFAULT_MIRROR = new java.util.HashSet<>(java.util.Arrays.asList(
+            "com.tencent.mm", "com.ss.android.ugc.aweme"));
 
     Set<String> mirrorPkgs() { return prefs().getStringSet("mirror_pkgs", DEFAULT_MIRROR); }
 
@@ -943,10 +950,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private View dimView, backBtn;
     private Runnable pendingPhoneLaunch;
 
-    /** 在手机上打开 pkg（或执行 launchOnPhone，比如通知的跳转），并把手机画面映射到眼镜 */
+    /**
+     * 在手机上打开 pkg（或执行 launchOnPhone，比如通知的跳转），并把手机画面映射到眼镜。
+     * pkg 为 null：不打开任何 App，直接映射手机现在的画面（眼镜胶囊上的「📱 手机」）。
+     */
     void openMirrored(String pkg, Runnable launchOnPhone) {
         if (glassesId == -1 || exited()) return;
-        Runnable launch = launchOnPhone != null ? launchOnPhone : () -> launchOnPhone(pkg);
+        Runnable launch = launchOnPhone != null ? launchOnPhone : pkg == null ? () -> { } : () -> launchOnPhone(pkg);
         enterDirectTouch();
         if (MirrorService.instance != null) {
             launch.run();
@@ -1014,7 +1024,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
     }
 
-    /** 手机进入直接触摸：撤黑屏和触控板，屏幕最暗但亮着（触摸穿透给手机上的 App），右上角放「返回眼镜」 */
+    /** 手机进入直接触摸：撤黑屏和触控板，屏幕最暗但亮着（触摸穿透给手机上的 App），放一个可拖动的悬浮球 */
     private void enterDirectTouch() {
         if (directTouch) return;
         directTouch = true;
@@ -1032,33 +1042,157 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 PixelFormat.TRANSPARENT);
         dlp.screenBrightness = 0.05f;
         dlp.setTitle("GlassDeskDim");
-        TextView b = new TextView(wc);
-        b.setText("👓 返回眼镜");
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(13);
-        b.setPadding(28, 14, 28, 14);
-        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setCornerRadius(40);
-        bg.setColor(0xCC333333);
-        b.setBackground(bg);
-        b.setOnClickListener(v -> backToGlasses());
+        View ball = buildMirrorBall(wc, wm);
         WindowManager.LayoutParams blp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
-        blp.gravity = Gravity.TOP | Gravity.END;
-        blp.x = 24;
-        blp.y = 150;
-        blp.setTitle("GlassDeskBack");
+        blp.gravity = Gravity.TOP | Gravity.START;
+        Rect screen = wm.getCurrentWindowMetrics().getBounds();
+        blp.x = prefs().getInt("ball_x", 0);
+        blp.y = prefs().getInt("ball_y", Math.round(screen.height() * 0.45f));
+        blp.setTitle("GlassDeskBall");
+        ballLp = blp;
         try {
             wm.addView(dimView, dlp);
-            wm.addView(b, blp);
-            backBtn = b;
+            wm.addView(ball, blp);
+            backBtn = ball;
             directWm = wm;
         } catch (Exception e) {
             Log.e(TAG, "direct touch overlay failed", e);
         }
+    }
+
+    // ---------------- 映射时的悬浮球 ----------------
+    //  不能放状态栏：ColorOS 投放时把状态栏那一条屏蔽掉（眼镜里看不到），而且系统状态栏盖在所有悬浮层上面，点不到。
+    //  放在内容区又会压住 App 自己的按钮，所以做成可拖动的小圆球：默认贴左边缘中间（抖音的按钮在右边），
+    //  哪里碍事就拖走，位置记住。点一下展开 [各映射 App 图标][👓 回到眼镜]，4 秒不点自动收起。
+
+    private WindowManager.LayoutParams ballLp;
+    private android.widget.LinearLayout ballMenu;
+    private int ballHomeX;
+    private final Runnable collapseBall = () -> setBallExpanded(false);
+
+    private View buildMirrorBall(Context wc, WindowManager wm) {
+        float dp = wc.getResources().getDisplayMetrics().density;
+        int size = Math.round(46 * dp);
+        android.widget.LinearLayout root = new android.widget.LinearLayout(wc);
+        root.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        root.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView ball = new TextView(wc);
+        ball.setText("👓");
+        ball.setTextSize(20);
+        ball.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable bb = new android.graphics.drawable.GradientDrawable();
+        bb.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        bb.setColor(0xB3333333);
+        bb.setStroke(Math.round(1.5f * dp), 0x80FFFFFF);
+        ball.setBackground(bb);
+        root.addView(ball, new android.widget.LinearLayout.LayoutParams(size, size));
+
+        ballMenu = new android.widget.LinearLayout(wc);
+        ballMenu.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        ballMenu.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = Math.round(8 * dp);
+        ballMenu.setPadding(pad, pad / 2, pad, pad / 2);
+        android.graphics.drawable.GradientDrawable mb = new android.graphics.drawable.GradientDrawable();
+        mb.setCornerRadius(size / 2f);
+        mb.setColor(0xE6333333);
+        ballMenu.setBackground(mb);
+        ballMenu.setVisibility(View.GONE);
+        android.content.pm.PackageManager pm = getPackageManager();
+        List<String> pkgs = new ArrayList<>(mirrorPkgs());
+        java.util.Collections.sort(pkgs);
+        int icon = Math.round(40 * dp);
+        for (String pkg : pkgs) {
+            android.graphics.drawable.Drawable d;
+            try { d = pm.getApplicationIcon(pkg); } catch (Exception e) { continue; }   // 没装就不放
+            android.widget.ImageView iv = new android.widget.ImageView(wc);
+            iv.setImageDrawable(d);
+            iv.setPadding(pad / 2, 0, pad / 2, 0);
+            iv.setOnClickListener(v -> { setBallExpanded(false); launchOnPhone(pkg); });
+            ballMenu.addView(iv, new android.widget.LinearLayout.LayoutParams(icon + pad, icon));
+        }
+        TextView back = new TextView(wc);
+        back.setText("👓 回到眼镜");
+        back.setTextColor(Color.WHITE);
+        back.setTextSize(15);
+        back.setPadding(pad, pad, pad, pad);
+        back.setOnClickListener(v -> backToGlasses());
+        ballMenu.addView(back);
+        android.widget.LinearLayout.LayoutParams mlp = new android.widget.LinearLayout.LayoutParams(-2, -2);
+        mlp.leftMargin = pad;
+        root.addView(ballMenu, mlp);
+
+        // 按住拖动挪位置（松手记住）；轻点展开/收起
+        ball.setOnTouchListener(new View.OnTouchListener() {
+            float sx, sy;
+            int ox, oy;
+            boolean drag;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (ballLp == null || directWm == null || backBtn == null) return false;
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        sx = e.getRawX(); sy = e.getRawY(); ox = ballLp.x; oy = ballLp.y; drag = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                        if (!drag && Math.hypot(dx, dy) > 12 * dp) { drag = true; setBallExpanded(false); }
+                        if (drag) {
+                            Rect b = directWm.getCurrentWindowMetrics().getBounds();
+                            ballLp.x = Math.max(0, Math.min(b.width() - size, Math.round(ox + dx)));
+                            ballLp.y = Math.max(0, Math.min(b.height() - size, Math.round(oy + dy)));
+                            try { directWm.updateViewLayout(backBtn, ballLp); } catch (Exception ignored) { }
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                        if (drag) prefs().edit().putInt("ball_x", ballLp.x).putInt("ball_y", ballLp.y).apply();
+                        else setBallExpanded(ballMenu.getVisibility() != View.VISIBLE);
+                        return true;
+                }
+                return false;
+            }
+        });
+        return root;
+    }
+
+    /** 展开时整条菜单要放得下：靠右边时先往左挪，收起再挪回球原来的位置 */
+    private void setBallExpanded(boolean on) {
+        if (ballMenu == null || ballLp == null || directWm == null || backBtn == null) return;
+        h.removeCallbacks(collapseBall);
+        if (on) {
+            ballHomeX = ballLp.x;
+            ballMenu.setVisibility(View.VISIBLE);
+            backBtn.post(() -> {
+                if (ballLp == null || directWm == null || backBtn == null) return;
+                int w = backBtn.getWidth();
+                int sw = directWm.getCurrentWindowMetrics().getBounds().width();
+                if (ballLp.x + w > sw) {
+                    ballLp.x = Math.max(0, sw - w);
+                    try { directWm.updateViewLayout(backBtn, ballLp); } catch (Exception ignored) { }
+                }
+            });
+            h.postDelayed(collapseBall, 4000);
+        } else {
+            ballMenu.setVisibility(View.GONE);
+            if (ballLp.x != ballHomeX && ballHomeX >= 0) {
+                ballLp.x = ballHomeX;
+                try { directWm.updateViewLayout(backBtn, ballLp); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    /** 调试：挪悬浮球（--ei x --ei y，手机像素） */
+    private void moveMirrorBar(int x, int y) {
+        if (backBtn == null || directWm == null || ballLp == null) return;
+        ballLp.x = x;
+        ballLp.y = y;
+        ballHomeX = x;
+        try { directWm.updateViewLayout(backBtn, ballLp); } catch (Exception e) { Log.w(TAG, "move ball " + e); }
+        Log.i(TAG, "mirror ball at " + x + "," + y);
     }
 
     private WindowManager directWm;
@@ -1069,9 +1203,12 @@ public class GlassService extends AccessibilityService implements DisplayManager
             try { if (dimView != null) directWm.removeView(dimView); } catch (Exception ignored) { }
             try { if (backBtn != null) directWm.removeView(backBtn); } catch (Exception ignored) { }
         }
+        h.removeCallbacks(collapseBall);
         dimView = null;
         backBtn = null;
         directWm = null;
+        ballLp = null;
+        ballMenu = null;
     }
 
     /** 「返回眼镜」：关掉映射窗口（映射授权留着，下次不用再点），手机回到黑屏触控板 */
