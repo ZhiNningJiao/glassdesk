@@ -83,6 +83,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_ADBTRUST = "io.local.glassdesk.ADBTRUST";
     /** 调试：等同在眼镜上点开某个 App（映射类的走映射）。--es pkg com.taobao.taobao */
     static final String ACTION_OPEN = "io.local.glassdesk.OPEN";
+    /** 调试：从眼镜的窗口记录里拿掉某个 App（测试时开过、你没用过的）。--es pkg com.taobao.taobao */
+    static final String ACTION_FORGET = "io.local.glassdesk.FORGET";
     /** tools/enhance.sh 跑完后发：马上重新查一次本机 adb 端口 */
     static final String ACTION_ADBCHECK = "io.local.glassdesk.ADBCHECK";
     /** 映射通知里的「结束映射」 */
@@ -148,6 +150,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_ADBTRUST.equals(a)) {
                 if (blackoutOn()) setBlackoutByUser(false);
                 new Thread(() -> Log.i(TAG, "adb trust → " + Shell.trustAdb()), "glassdesk-trust").start();
+            } else if (ACTION_FORGET.equals(a)) {
+                String pkg = i.getStringExtra("pkg");
+                if (pkg != null) { forgetApp(pkg); Log.i(TAG, "session 拿掉 " + pkg + " → " + prefs().getString("session", "")); }
             } else if (ACTION_OPEN.equals(a)) {
                 String pkg = i.getStringExtra("pkg");
                 if (pkg != null) bringToFront(pkg);
@@ -319,6 +324,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_ADBTRUST);
         f.addAction(ACTION_ADBCHECK);
         f.addAction(ACTION_OPEN);
+        f.addAction(ACTION_FORGET);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
@@ -994,9 +1000,11 @@ public class GlassService extends AccessibilityService implements DisplayManager
         sorted.sort((a, b) -> Integer.compare(a.getLayer(), b.getLayer()));   // 底层在前
         Rect full = fullRect();
         List<JSONObject> session = loadSession();
+        // 映射类 App（微信、抖音）不在眼镜上恢复，也不进任务栏，记下来只会挤掉真正的眼镜 App（最多记 8 个）
+        session.removeIf(o -> isMirrorApp(o.optString("pkg")));
         for (AccessibilityWindowInfo w : sorted) {
             String pkg = pkgOf(w);
-            if (pkg == null || !isUserApp(pkg)) continue;
+            if (pkg == null || !isUserApp(pkg) || isMirrorApp(pkg)) continue;
             Rect r = new Rect();
             w.getBoundsInScreen(r);
             if (r.isEmpty()) continue;
