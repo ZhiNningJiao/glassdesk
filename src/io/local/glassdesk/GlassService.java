@@ -321,6 +321,16 @@ public class GlassService extends AccessibilityService implements DisplayManager
         h.postDelayed(adbWatch, 5_000);
         Server.setOnDeath(() -> h.post(() -> { if (glassesId != -1 && !exited()) ensureServerLater(2500); }));
         startWatchdog();
+        // 手机边上的无障碍悬浮按钮：默认点一下是「关掉 GlassDesk 的无障碍」（2026-11-14 你在映射时碰到，眼镜模式整个失灵）。
+        // 声明 flagRequestAccessibilityButton 后，点它改成交给 GlassDesk：回到眼镜 / 打开眼镜桌面，不会再关掉服务。
+        try {
+            getAccessibilityButtonController().registerAccessibilityButtonCallback(
+                    new android.accessibilityservice.AccessibilityButtonController.AccessibilityButtonCallback() {
+                        @Override public void onClicked(android.accessibilityservice.AccessibilityButtonController c) { onA11yButton(); }
+                    }, h);
+        } catch (Exception e) {
+            Log.w(TAG, "a11y button " + e);
+        }
         ModeTile.refresh(this);
         dm = getSystemService(DisplayManager.class);
         if (folders == null) folders = new FolderSync(this);
@@ -528,6 +538,17 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 .build();
         try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_MODE, n); }
         catch (Exception e) { Log.w(TAG, "mode notification failed " + e); }
+    }
+
+    /** 无障碍悬浮按钮：插着眼镜 = 回到眼镜（映射中）或打开眼镜桌面；没插 = 打开 GlassDesk 主页 */
+    private void onA11yButton() {
+        if (glassesId != -1 && !exited()) {
+            if (directTouch) backToGlasses(); else openLauncherOn(null);
+            logEvent("无障碍悬浮按钮：" + (directTouch ? "回到眼镜" : "打开眼镜桌面"));
+        } else {
+            try { startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+            catch (Exception e) { Log.w(TAG, "open main " + e); }
+        }
     }
 
     // ---------------- 主线程看门狗 ----------------
