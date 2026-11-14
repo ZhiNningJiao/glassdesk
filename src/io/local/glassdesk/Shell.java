@@ -52,10 +52,51 @@ final class Shell {
     // ---------------- 两个来源：Shizuku，或自建助手（ShellHelper，adb 启动，信箱传话） ----------------
 
     private static volatile java.io.File mailbox;
+    private static volatile android.content.Context app;
+    /** 本机 adb（127.0.0.1:5555）端口开着吗：后台线程定期查（主线程不许碰网络） */
+    private static volatile boolean adbPort;
 
     /** GlassService / MainActivity 启动时调一次：信箱 = 自己的外部私有目录（别的 App 进不去） */
     static void init(android.content.Context c) {
+        if (app == null) app = c.getApplicationContext();
         if (mailbox == null) mailbox = c.getExternalFilesDir("shell");
+        refreshAdb();
+    }
+
+    /** 后台查一次本机 adb 端口 */
+    static void refreshAdb() {
+        new Thread(() -> adbPort = AdbClient.portOpen(), "glassdesk-adbcheck").start();
+    }
+
+    static boolean adbTrusted() {
+        android.content.Context c = app;
+        return c != null && c.getSharedPreferences("glassdesk", android.content.Context.MODE_PRIVATE).getBoolean("adb_trusted", false);
+    }
+
+    static boolean adbReady() { return adbPort && adbTrusted(); }
+
+    /** 第一次连本机 adb：手机弹「允许 USB 调试吗？」，勾「始终允许」。成功返回 true。不要在主线程调用。 */
+    static boolean trustAdb() {
+        android.content.Context c = app;
+        if (c == null) return false;
+        String out = AdbClient.run(c, "echo glassdesk-ok", 60_000);
+        boolean ok = out != null && out.contains("glassdesk-ok");
+        c.getSharedPreferences("glassdesk", android.content.Context.MODE_PRIVATE).edit().putBoolean("adb_trusted", ok).apply();
+        adbPort = ok || AdbClient.portOpen();
+        Log.i(TAG, "本机 adb " + (ok ? "已信任" : "没连上/没被允许"));
+        return ok;
+    }
+
+    /** 拔眼镜时 adb 服务会重启：等端口重新开起来（最多 ms 毫秒）。不要在主线程调用。 */
+    static boolean waitAdb(long ms) {
+        if (!adbTrusted()) return false;
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            if (AdbClient.portOpen()) { adbPort = true; return true; }
+            try { Thread.sleep(500); } catch (InterruptedException e) { return false; }
+        }
+        adbPort = false;
+        return false;
     }
 
     static boolean shizukuAvailable() {
@@ -78,9 +119,9 @@ final class Shell {
         return f.exists() && System.currentTimeMillis() - f.lastModified() < 10_000;
     }
 
-    static boolean available() { return shizukuAvailable() || helperAlive(); }
+    static boolean available() { return shizukuAvailable() || adbPort || helperAlive(); }
 
-    static boolean granted() { return shizukuGranted() || helperAlive(); }
+    static boolean granted() { return shizukuGranted() || adbReady() || helperAlive(); }
 
     /** 弹 Shizuku 的授权框（你点「允许」一次，之后 Shizuku 记住） */
     static void requestPermission() {
@@ -93,6 +134,8 @@ final class Shell {
 
     static String status() {
         if (shizukuGranted()) return "✅ 已开启（Shizuku）";
+        if (adbReady()) return "✅ 已开启（本机 adb）";
+        if (adbPort && !adbTrusted()) return "本机 adb 端口开着，点这里连接（手机会问「允许 USB 调试」）";
         if (helperAlive()) return "✅ 已开启（adb 助手）";
         if (shizukuAvailable()) return "Shizuku 在运行但这台手机不让它授权；用 adb 助手（tools/shell-helper.sh start）";
         return "未开启（手机重启后要用 adb 启动助手：tools/shell-helper.sh start）";
@@ -101,7 +144,13 @@ final class Shell {
     /** 跑一条白名单里的命令，返回 stdout+stderr；不在白名单或失败返回 null。不要在主线程调用。 */
     static String run(String cmd) {
         if (!allowed(cmd)) { Log.w(TAG, "blocked: " + cmd); return null; }
-        if (!shizukuGranted()) return helperAlive() ? runViaHelper(cmd) : null;
+        if (!shizukuGranted()) {
+            if (adbTrusted() && app != null) {
+                String out = AdbClient.run(app, cmd, 0);
+                if (out != null) { adbPort = true; return out; }
+            }
+            return helperAlive() ? runViaHelper(cmd) : null;
+        }
         try {
             // Shizuku 13 把 newProcess 收成了 private（官方推荐 UserService）；这里只跑几条短命令，反射最省事
             Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);

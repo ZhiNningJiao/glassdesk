@@ -79,6 +79,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_SHELLTEST = "io.local.glassdesk.SHELLTEST";
     /** 调试：增强模式立即修手机上所有卡尺寸的任务（不限包名） */
     static final String ACTION_REPAIR = "io.local.glassdesk.REPAIR";
+    /** 调试：第一次连本机 adb（先撤黑屏，不然系统的「允许 USB 调试」框会被黑屏挡住） */
+    static final String ACTION_ADBTRUST = "io.local.glassdesk.ADBTRUST";
     static final String CHANNEL = "glasses";
     static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
 
@@ -131,6 +133,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
                 Log.i(TAG, lastEvent);
                 if (simGlasses()) scan();
+            } else if (ACTION_ADBTRUST.equals(a)) {
+                if (blackoutOn()) setBlackoutByUser(false);
+                new Thread(() -> Log.i(TAG, "adb trust → " + Shell.trustAdb()), "glassdesk-trust").start();
             } else if (ACTION_REPAIR.equals(a)) {
                 repairAfterUnplug(null);
             } else if (ACTION_SHELLTEST.equals(a)) {
@@ -228,6 +233,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
     @Override protected void onServiceConnected() {
         instance = this;
         Shell.init(this);
+        // 增强模式可用（Shizuku 或 adb 助手）就接管「点按圆点」：平时关，映射时开
+        h.postDelayed(() -> {
+            if (Shell.granted() && !prefs().getBoolean("touches_managed", false)) setTouchDots(false);
+        }, 1500);
+        h.post(new Runnable() {                            // 每 30 秒查一次本机 adb 端口（主线程不能碰网络）
+            @Override public void run() { Shell.refreshAdb(); h.postDelayed(this, 30_000); }
+        });
         ModeTile.refresh(this);
         dm = getSystemService(DisplayManager.class);
         if (folders == null) folders = new FolderSync(this);
@@ -255,6 +267,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_BAR);
         f.addAction(ACTION_SHELLTEST);
         f.addAction(ACTION_REPAIR);
+        f.addAction(ACTION_ADBTRUST);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
         try {
@@ -476,7 +489,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Set<String> risky = new java.util.LinkedHashSet<>(atRisk);
         atRisk.clear();
         glassesPkgs.clear();
-        if (Shell.granted() && !used.isEmpty()) {
+        if ((Shell.granted() || Shell.adbTrusted()) && !used.isEmpty()) {
             lastEvent = "眼镜已拔出，增强模式检查窗口";
             h.postDelayed(() -> repairAfterUnplug(used), 900);
         } else {
@@ -494,6 +507,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (d0 != null) d0.getRealSize(ps); else ps.set(1080, 2376);
         int w = Math.min(ps.x, ps.y), hh = Math.max(ps.x, ps.y);
         new Thread(() -> {
+            Shell.waitAdb(15_000);                         // 拔眼镜时 USB 口切换，adb 服务会重启，等它回来
             List<Shell.StuckTask> stuck = Shell.findStuck(pkgs, w, hh);
             List<String> fixed = new ArrayList<>(), removed = new ArrayList<>();
             for (Shell.StuckTask t : stuck) (Shell.repair(t, w, hh) ? fixed : removed).add(t.pkg);

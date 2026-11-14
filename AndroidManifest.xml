@@ -15,6 +15,8 @@
     <!-- 映射：微信这类 App 在手机上跑，把手机画面画到眼镜上（录屏类前台服务，授权由用户在系统框里点） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- 增强模式：GlassDesk 自己当 adb 客户端，只连手机本机的 127.0.0.1:5555（见 AdbClient.java），不访问外网 -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- 增强模式：Shizuku 靠这条声明认出客户端、把 binder 送过来（官方 aar 合并清单时自动加，我们手动拆的 jar 得自己写） -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 

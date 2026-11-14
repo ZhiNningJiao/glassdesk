@@ -120,7 +120,12 @@ public class MainActivity extends Activity {
 
         setupBtn = addButton(col, "", this::runWizard);
         mirrorBtn = addButton(col, "", this::pickMirrorApps);
-        shellBtn = addButton(col, "", () -> { Shell.requestPermission(); refresh(); });
+        shellBtn = addButton(col, "", () -> {
+            if (Shell.granted()) { Shell.refreshAdb(); refresh(); return; }
+            if (Shell.shizukuAvailable() && !Shell.shizukuGranted()) Shell.requestPermission();
+            shellBtn.setText("增强模式：正在连接本机 adb……手机弹「允许 USB 调试吗？」就勾「始终允许」再点允许");
+            new Thread(() -> { Shell.trustAdb(); runOnUiThread(this::refresh); }, "glassdesk-trust").start();
+        });
         modeBtn = addButton(col, "", () -> {
             GlassService s = GlassService.instance;
             if (s != null) s.setModeOn(!ModeTile.modeOn(this));
@@ -192,7 +197,7 @@ public class MainActivity extends Activity {
         setupBtn.setEnabled(!missing.isEmpty());
         modeBtn.setText(ModeTile.modeOn(this) ? "眼镜模式：开（点这里关闭，手机马上恢复原样）" : "眼镜模式：关（点这里打开）");
         shellBtn.setText("增强模式：" + Shell.status());
-        shellBtn.setEnabled(Shell.shizukuAvailable() && !Shell.granted());
+        shellBtn.setEnabled(true);
         StringBuilder mm = new StringBuilder();
         for (String p : mirrorSet()) { if (mm.length() > 0) mm.append("、"); mm.append(label(p)); }
         mirrorBtn.setText("映射到眼镜的 App：" + (mm.length() == 0 ? "无" : mm) + "（点此修改）");
