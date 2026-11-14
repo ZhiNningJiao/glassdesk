@@ -14,7 +14,44 @@ import android.widget.TextView;
 /** 状态页：权限是否齐、眼镜状态、上次窗口记录，加几个手动按钮。 */
 public class MainActivity extends Activity {
     private TextView status;
-    private Button setupBtn;
+    private Button setupBtn, mirrorBtn, modeBtn, shellBtn;
+
+    // ---------------- 映射到眼镜的 App ----------------
+    //  这些 App 在眼镜上画得不对（比如微信按手机的 480 dpi 画，放大三倍），改成留在手机上跑、把手机画面映射过去。
+
+    private java.util.Set<String> mirrorSet() {
+        return new java.util.HashSet<>(getSharedPreferences("glassdesk", MODE_PRIVATE)
+                .getStringSet("mirror_pkgs", GlassService.DEFAULT_MIRROR));
+    }
+
+    private String label(String pkg) {
+        try { return String.valueOf(getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(pkg, 0))); }
+        catch (Exception e) { return pkg; }
+    }
+
+    private void pickMirrorApps() {
+        android.content.pm.PackageManager pm = getPackageManager();
+        Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        java.util.TreeMap<String, String> apps = new java.util.TreeMap<>();      // 名字 → 包名，按名字排
+        for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
+            String pkg = ri.activityInfo.packageName;
+            if (!pkg.equals(getPackageName())) apps.put(String.valueOf(ri.loadLabel(pm)) + " ", pkg);
+        }
+        String[] names = apps.keySet().toArray(new String[0]);
+        String[] pkgs = apps.values().toArray(new String[0]);
+        java.util.Set<String> sel = mirrorSet();
+        boolean[] checked = new boolean[pkgs.length];
+        for (int i = 0; i < pkgs.length; i++) checked[i] = sel.contains(pkgs[i]);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("映射到眼镜的 App（在手机上运行）")
+                .setMultiChoiceItems(names, checked, (d, i, on) -> { if (on) sel.add(pkgs[i]); else sel.remove(pkgs[i]); })
+                .setPositiveButton("保存", (d, w) -> {
+                    getSharedPreferences("glassdesk", MODE_PRIVATE).edit().putStringSet("mirror_pkgs", sel).apply();
+                    refresh();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
 
     // ---------------- 一键设置向导 ----------------
     //  安卓不让 App 自己打开无障碍/悬浮窗/通知，只能把用户送到对应页面拨开关。
@@ -71,6 +108,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Shell.init(this);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (20 * getResources().getDisplayMetrics().density);
@@ -81,15 +119,28 @@ public class MainActivity extends Activity {
         col.addView(status);
 
         setupBtn = addButton(col, "", this::runWizard);
-        addButton(col, "退出眼镜模式（撤黑屏、停掉自动操作，重新插拔眼镜恢复）", () -> {
+        mirrorBtn = addButton(col, "", this::pickMirrorApps);
+        shellBtn = addButton(col, "", () -> {
+            if (Shell.trusted()) { Shell.refreshAdb(() -> runOnUiThread(this::refresh)); return; }
+            shellBtn.setText("增强模式：正在连接本机 adb……手机弹「允许 USB 调试吗？」就勾「始终允许」再点允许");
+            new Thread(() -> { Shell.trustAdb(); runOnUiThread(this::refresh); }, "glassdesk-trust").start();
+        });
+        modeBtn = addButton(col, "", () -> {
             GlassService s = GlassService.instance;
-            if (s != null) s.exitGlassesMode();
+            if (s != null) s.setModeOn(!ModeTile.modeOn(this));
+            else getSharedPreferences("glassdesk", MODE_PRIVATE).edit().putBoolean("mode_on", !ModeTile.modeOn(this)).apply();
+            ModeTile.refresh(this);
             refresh();
         });
-        addButton(col, "重新进入眼镜模式", () -> {
-            GlassService s = GlassService.instance;
-            if (s != null) s.reenterGlassesMode();
-            refresh();
+        addButton(col, "把「眼镜模式」开关加到下拉快捷栏", () -> {
+            try {
+                getSystemService(android.app.StatusBarManager.class).requestAddTileService(
+                        new android.content.ComponentName(this, ModeTile.class), "眼镜模式",
+                        android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_view),
+                        getMainExecutor(), r -> { });
+            } catch (Exception e) {
+                android.widget.Toast.makeText(this, "请在下拉快捷栏的编辑里手动添加「眼镜模式」", android.widget.Toast.LENGTH_LONG).show();
+            }
         });
         addButton(col, "在眼镜上恢复上次的窗口", () -> {
             GlassService s = GlassService.instance;
@@ -131,6 +182,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         refresh();
+        Shell.refreshAdb(() -> runOnUiThread(this::refresh));
         // 通知权限是弹框，结果走 onRequestPermissionsResult；设置页回来走这里
         if (wizardStep == STEP_OVERLAY || wizardStep == STEP_A11Y) wizardReturned();
     }
@@ -143,6 +195,12 @@ public class MainActivity extends Activity {
         setupBtn.setText(missing.isEmpty() ? "✅ 权限都已就绪"
                 : "一键设置：还差 " + String.join("、", missing) + "（每页拨一个开关、按返回，自动跳下一项）");
         setupBtn.setEnabled(!missing.isEmpty());
+        modeBtn.setText(ModeTile.modeOn(this) ? "眼镜模式：开（点这里关闭，手机马上恢复原样）" : "眼镜模式：关（点这里打开）");
+        shellBtn.setText("增强模式：" + Shell.status());
+        shellBtn.setEnabled(true);
+        StringBuilder mm = new StringBuilder();
+        for (String p : mirrorSet()) { if (mm.length() > 0) mm.append("、"); mm.append(label(p)); }
+        mirrorBtn.setText("映射到眼镜的 App：" + (mm.length() == 0 ? "无" : mm) + "（点此修改）");
         GlassService s = GlassService.instance;
         StringBuilder sb = new StringBuilder("GlassDesk\n\n");
         sb.append("无障碍服务：").append(s != null ? "✅ 运行中" : a11yOk() ? "⏳ 已开启，等系统连上" : "❌ 未开启").append('\n');
@@ -150,7 +208,7 @@ public class MainActivity extends Activity {
         sb.append("通知权限：").append(notifOk() ? "✅" : "❌").append('\n');
         if (s != null) {
             sb.append("眼镜：").append(s.glassesId() == -1 ? "未连接" : "display " + s.glassesId()
-                    + (s.exited() ? "（已退出眼镜模式）" : "")).append('\n');
+                    + (s.exited() ? "（眼镜模式关着）" : "")).append('\n');
             sb.append("黑屏：").append(s.blackoutOn() ? "开" : "关").append('\n');
             sb.append("最近：").append(s.lastEvent).append('\n');
         }

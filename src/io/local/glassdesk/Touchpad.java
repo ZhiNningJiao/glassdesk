@@ -198,10 +198,8 @@ final class Touchpad {
             recentsWm = wc.getSystemService(WindowManager.class);
             recentsWm.addView(dim, lp);
             recents = dim;
-            // 光标要盖在多任务层上面：重新挂一次光标窗口
-            if (pointer != null && pointerWm != null) {
-                try { pointerWm.removeView(pointer); pointerWm.addView(pointer, pointerLp); } catch (Exception ignored) { }
-            }
+            if (dock != null) dock.hide();
+            raisePointer();                                            // 光标要盖在多任务层上面
         } catch (Exception e) {
             Log.w(TAG, "recents failed " + e);
         }
@@ -279,7 +277,8 @@ final class Touchpad {
         gyroOn = !"touchpad".equals(svc.prefs().getString("pointer_mode", "gyro"));
         startGyro();
         if (d != null) showPill(d);
-        h.postDelayed(() -> showHint(gyroOn ? "陀螺仪模式 · 四指轻点切换" : "触控板模式 · 四指轻点切换"), 800);
+        dock = new Dock(svc, this, d, screenH);
+        h.postDelayed(() -> showHint((gyroOn ? "陀螺仪模式" : "触控板模式") + " · 四指轻点切换 · 光标移到最底边呼出任务栏"), 800);
     }
 
     // ---------------- 模式：陀螺仪 / 触控板 ----------------
@@ -298,7 +297,7 @@ final class Touchpad {
     //  放在窗口标题栏正中（那里本来是空的拖动区），用光标点：左半切模式，右半打开通知
 
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell;
+    private android.widget.TextView pillMode, pillBell, pillPhone;
     private WindowManager pillWm;
 
     private void showPill(Display d) {
@@ -322,7 +321,15 @@ final class Touchpad {
             pillBell.setTextSize(13);
             pillBell.setPadding(ph, pv, ph, pv);
             pillBell.setOnClickListener(v -> svc.openLauncherOn("通知"));
+            // 切到「手滑」：把手机现在的画面映射到眼镜，直接在手机上操作
+            pillPhone = new android.widget.TextView(wc);
+            pillPhone.setTextColor(Color.WHITE);
+            pillPhone.setTextSize(13);
+            pillPhone.setPadding(ph, pv, ph, pv);
+            pillPhone.setText("📱 手机");
+            pillPhone.setOnClickListener(v -> svc.openMirrored(null, null));
             pill.addView(pillMode);
+            pill.addView(pillPhone);
             pill.addView(pillBell);
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -531,11 +538,21 @@ final class Touchpad {
         Log.i(TAG, "voice key: no keyboard on glasses");
     }
 
+    private Dock dock;
+
     private void placePointer() {
         if (pointerLp == null) return;
         pointerLp.x = Math.round(px);
         pointerLp.y = Math.round(py);
         if (pointer != null && pointer.isAttachedToWindow()) pointerWm.updateViewLayout(pointer, pointerLp);
+        if (dock != null && recents == null) dock.onPointer(px, py);
+    }
+
+    /** 新的无障碍层（多任务、任务栏）盖上来之后，把光标窗口重新挂一次，保持在最上面 */
+    void raisePointer() {
+        if (pointer != null && pointerWm != null) {
+            try { pointerWm.removeView(pointer); pointerWm.addView(pointer, pointerLp); } catch (Exception ignored) { }
+        }
     }
 
     private void setPressedLook(boolean on) {
@@ -575,6 +592,7 @@ final class Touchpad {
     }
 
     void destroy() {
+        if (dock != null) { dock.destroy(); dock = null; }
         hideRecents();
         removeHint();
         if (pill != null && pillWm != null) {
