@@ -96,7 +96,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     /** 映射通知里的「结束映射」 */
     static final String ACTION_MIRROR_STOP = "io.local.glassdesk.MIRROR_STOP";
     static final String CHANNEL = "glasses";
-    static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
+    static final int NOTIF_MODE = 1, NOTIF_STUCK = 2, NOTIF_A11Y_OFF = 5;
 
     static volatile GlassService instance;
 
@@ -313,6 +313,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     @Override protected void onServiceConnected() {
         instance = this;
+        getSystemService(android.app.NotificationManager.class).cancel(NOTIF_A11Y_OFF);
         Shell.init(this);
         // 增强模式能用就接管「点按圆点」：平时关，映射时开。每次连上都归位成关
         // （上一个实例在映射中被杀掉/崩溃时，圆点会一直开着）
@@ -389,6 +390,24 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (ma != null) ma.finishAndRemoveTask();
         if (notifs != null) notifs.removeBanner();
         instance = null;
+        // 无障碍被关掉了（悬浮按钮、设置里、系统）：GlassDesk 自己开不回来（也不该开——那是你的总退路），
+        // 发一条通知，点一下直达无障碍设置。3 秒内又连上（ColorOS 改设置时会重连一下）就不发。
+        Context app = getApplicationContext();
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (GlassService.instance != null) return;
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(app, 9,
+                    new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    android.app.PendingIntent.FLAG_IMMUTABLE);
+            android.app.Notification n = new android.app.Notification.Builder(app, CHANNEL)
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .setContentTitle("GlassDesk 的无障碍被关掉了")
+                    .setContentText("眼镜模式暂停。点这里 → 已下载的应用 → GlassDesk → 打开")
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build();
+            try { app.getSystemService(android.app.NotificationManager.class).notify(NOTIF_A11Y_OFF, n); }
+            catch (Exception ignored) { }
+        }, 3000);
         ModeTile.refresh(this);
         registered = false;
         try { dm.unregisterDisplayListener(this); } catch (Exception ignored) { }
