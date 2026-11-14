@@ -135,6 +135,12 @@ final class Notifs {
     /** 在眼镜上打开这条通知：优先发通知自带的 PendingIntent，没有就打开对应 App */
     void open(Item it) {
         it.read = true;
+        if (svc.isWindowApp(it.pkg) && Server.alive()) {   // 微信：在眼镜的 App 窗口（虚拟屏）里打开这条通知
+            svc.openInWindow(it.pkg, id -> openOn(it, id));
+            removeBanner();
+            svc.onNotifsChanged();
+            return;
+        }
         if (svc.isMirrorApp(it.pkg)) {               // 微信这类：在手机上打开这条通知，再映射到眼镜
             svc.openMirrored(it.pkg, () -> openOn(it, android.view.Display.DEFAULT_DISPLAY));
             removeBanner();

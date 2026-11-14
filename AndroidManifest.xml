@@ -70,6 +70,17 @@
             android:resizeableActivity="true"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|density"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <!-- 眼镜上的 App 窗口：微信放进 shell 小服务建的虚拟屏里，画面直接画进这个窗口 -->
+        <activity
+            android:name=".AppWindowActivity"
+            android:exported="false"
+            android:label="眼镜窗口"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:taskAffinity="io.local.glassdesk.appwin"
+            android:resizeableActivity="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|density"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
         <service
             android:name=".MirrorService"
             android:exported="false"

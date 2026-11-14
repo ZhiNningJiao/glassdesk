@@ -491,6 +491,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             prefs().edit().putString("entered", "").apply();     // 插着眼镜就当新插入：重新黑屏、恢复窗口
             if (glassesId != -1) enterGlassesMode(glassesId); else scan();
         } else {
+            closeAppWindow();
             stopMirrorAll();
             hideBlackout();
             if (notifs != null) notifs.removeBanner();
@@ -731,6 +732,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         restoring = false;
         fsInFlight.clear();
         fsDone.clear();
+        closeAppWindow();                  // 先放掉虚拟屏，微信回手机（不然它跟着窗口一起被挪来挪去）
         parkMirror();
         hideBlackout();
         if (notifs != null) notifs.removeBanner();
@@ -1313,6 +1315,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
      */
     void openMirrored(String pkg, Runnable launchOnPhone) {
         if (glassesId == -1 || exited()) return;
+        if (pkg != null && launchOnPhone == null && isWindowApp(pkg) && Server.alive()) { openInWindow(pkg, null); return; }
         Runnable launch = launchOnPhone != null ? launchOnPhone : pkg == null ? () -> { } : () -> launchOnPhone(pkg);
         enterDirectTouch();
         if (MirrorService.instance != null) {
@@ -1332,6 +1335,80 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
         lastEvent = "映射 " + pkg;
         logEvent(lastEvent);
+    }
+
+    // ---------------- 眼镜上的 App 窗口（虚拟屏）：微信 ----------------
+    //  shell 小服务在跑时，微信不再映射手机屏，而是放进一块虚拟屏、在眼镜上开成独立窗口，用触控板操作，手机不亮。
+    //  小服务不在时退回映射。抖音仍然映射（要在手机上直接划）。
+
+    static final Set<String> DEFAULT_WINDOW = new java.util.HashSet<>(java.util.Collections.singletonList("com.tencent.mm"));
+
+    Set<String> windowPkgs() { return prefs().getStringSet("window_pkgs", DEFAULT_WINDOW); }
+
+    boolean isWindowApp(String pkg) { return pkg != null && windowPkgs().contains(pkg); }
+
+    /** 在眼镜的 App 窗口里打开 pkg；onDisplay 拿到虚拟屏 id 后执行（通知跳到某条消息用），可以为 null */
+    void openInWindow(String pkg, java.util.function.IntConsumer onDisplay) {
+        if (glassesId == -1 || exited()) return;
+        if (!Server.alive()) { openMirrored(pkg, null); return; }
+        if (directTouch) backToGlasses();
+        try {
+            Intent i = new Intent(this, AppWindowActivity.class).putExtra(AppWindowActivity.EXTRA_PKG, pkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            ActivityOptions o = ActivityOptions.makeBasic();
+            o.setLaunchDisplayId(glassesId);
+            startActivity(i, o.toBundle());
+        } catch (Exception e) {
+            Log.w(TAG, "app window failed " + e);
+            openMirrored(pkg, null);
+            return;
+        }
+        if (onDisplay != null) waitForWindow(onDisplay, 0);
+        logEvent("眼镜窗口打开 " + pkg);
+    }
+
+    private void waitForWindow(java.util.function.IntConsumer onDisplay, int n) {
+        AppWindowActivity w = AppWindowActivity.instance;
+        if (w != null && w.displayId() >= 0) { w.runOnVirtualDisplay(() -> onDisplay.accept(w.displayId())); return; }
+        if (n < 30) h.postDelayed(() -> waitForWindow(onDisplay, n + 1), 200);
+    }
+
+    /** 用 shell 把 pkg 开到某块屏（App 窗口的虚拟屏）上；手机上已经在跑的会整个挪过去 */
+    void launchOnDisplay(String pkg, int displayId, Runnable done) {
+        Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
+        String comp = li == null || li.getComponent() == null ? null : li.getComponent().flattenToShortString();
+        if (comp == null || !Shell.safe(comp)) return;
+        Display vd = dm.getDisplay(displayId);
+        Point size = new Point();
+        if (vd != null) vd.getRealSize(size);
+        new Thread(() -> {
+            String out = Shell.run("am start --display " + displayId + " -f 0x10200000"
+                    + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp);
+            Log.i(TAG, "open " + comp + " on display " + displayId + " → " + (out == null ? "null" : out.trim()));
+            try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+            if (size.x > 0) logEvent("眼镜窗口 " + pkg + (Shell.fillDisplay(pkg, displayId, size.x, size.y) ? " 已铺满" : " 没能铺满"));
+            if (done != null) h.post(done);
+        }, "glassdesk-launchvd").start();
+    }
+
+    /** App 窗口关了、虚拟屏放掉以后：App 回到手机，尺寸不对就修（和拔眼镜一样） */
+    void repairAfterWindow(String pkg) {
+        if (pkg == null || !Shell.trusted()) return;
+        Display d0 = dm.getDisplay(Display.DEFAULT_DISPLAY);
+        Point ps = new Point();
+        if (d0 != null) d0.getRealSize(ps); else ps.set(1080, 2376);
+        int w = Math.min(ps.x, ps.y), hh = Math.max(ps.x, ps.y);
+        new Thread(() -> {
+            try { Thread.sleep(800); } catch (InterruptedException ignored) { }
+            for (Shell.StuckTask t : Shell.findStuck(java.util.Collections.singleton(pkg), w, hh)) {
+                logEvent("眼镜窗口关了，" + pkg + (Shell.repair(t, w, hh) ? " 回手机修好" : " 回手机修不好，已移除"));
+            }
+        }, "glassdesk-winrepair").start();
+    }
+
+    private void closeAppWindow() {
+        AppWindowActivity w = AppWindowActivity.instance;
+        if (w != null) { w.markClosing(); w.finishAndRemoveTask(); }
     }
 
     private void launchOnPhone(String pkg) {

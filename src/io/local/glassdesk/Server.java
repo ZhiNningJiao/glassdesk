@@ -156,5 +156,13 @@ final class Server {
         return callInt(ShellServer.RELEASE_DISPLAY, d, false) > 0;
     }
 
+    static boolean key(int displayId, int keyCode) {
+        if (!alive()) return false;
+        Parcel d = begin();
+        d.writeInt(displayId);
+        d.writeInt(keyCode);
+        return callInt(ShellServer.INJECT_KEY, d, true) > 0;
+    }
+
     static boolean ping() { return callInt(ShellServer.PING, begin(), false) == 1; }
 }

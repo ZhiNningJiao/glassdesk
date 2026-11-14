@@ -35,7 +35,7 @@ public final class ShellServer extends Binder {
     static final String DESCRIPTOR = "io.local.glassdesk.IShellServer";
     static final String AUTHORITY = "io.local.glassdesk.server";
     static final int PING = 1, INJECT = 2, CREATE_DISPLAY = 3, RESIZE_DISPLAY = 4, SET_SURFACE = 5, RELEASE_DISPLAY = 6,
-            IME_POLICY = 7;
+            IME_POLICY = 7, INJECT_KEY = 8;
     /** INJECT 的 kind */
     static final int KIND_MOUSE = 0, KIND_TOUCH = 1;
 
@@ -139,6 +139,23 @@ public final class ShellServer extends Binder {
         }
     }
 
+    private boolean injectKey(int displayId, int keyCode) {
+        if (injectMethod == null) return false;
+        long now = SystemClock.uptimeMillis();
+        boolean ok = true;
+        for (int action : new int[]{android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+            android.view.KeyEvent k = new android.view.KeyEvent(now, now, action, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            try {
+                android.view.KeyEvent.class.getMethod("setDisplayId", int.class).invoke(k, displayId);
+                ok &= (boolean) injectMethod.invoke(inputManager, k, 0);
+            } catch (Throwable t) {
+                Log.w(TAG, "key inject failed " + t);
+                return false;
+            }
+        }
+        return ok;
+    }
+
     // ---------------- 虚拟屏 ----------------
     //  和 scrcpy 的 --new-display 一样的标志：公开 + 只放自己的内容 + 能触摸 + 受信任（能开别的 App、显示输入法）。
     //  不加 DESTROY_CONTENT_ON_REMOVAL：窗口关掉时上面的 App 回到手机，不被关掉。
@@ -172,6 +189,22 @@ public final class ShellServer extends Binder {
         } catch (Throwable t) {
             Log.e(TAG, "create display failed", t);
             return -1;
+        }
+    }
+
+    /**
+     * 把虚拟屏的默认窗口模式设成全屏：ColorOS 开着「外接屏强制桌面模式」，受信任的公开虚拟屏也被当成桌面，
+     * App 开上来是小窗，还会套用它记着的旧小窗位置（实测微信缩在右下角）。
+     */
+    private boolean setFullscreen(int displayId) {
+        try {
+            Object wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null);
+            wm.getClass().getMethod("setWindowingMode", int.class, int.class).invoke(wm, displayId, 1);   // 1 = FULLSCREEN
+            Log.i(TAG, "display " + displayId + " windowing mode → fullscreen");
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "set windowing mode failed " + t + (t.getCause() != null ? " / " + t.getCause() : ""));
+            return false;
         }
     }
 
@@ -214,7 +247,10 @@ public final class ShellServer extends Binder {
                 int w = data.readInt(), h = data.readInt(), dpi = data.readInt();
                 Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
                 int id = createDisplay(name, w, h, dpi, s);
-                if (id >= 0) setImePolicy(id, 0);              // 0 = DISPLAY_IME_POLICY_LOCAL：键盘画在这块屏上
+                if (id >= 0) {
+                    setFullscreen(id);
+                    setImePolicy(id, 0);                         // 0 = DISPLAY_IME_POLICY_LOCAL：键盘画在这块屏上
+                }
                 reply.writeNoException();
                 reply.writeInt(id);
                 return true;
@@ -242,6 +278,12 @@ public final class ShellServer extends Binder {
                 if (vd != null) { vd.release(); displays.remove(id); }
                 reply.writeNoException();
                 reply.writeInt(vd != null ? 1 : 0);
+                return true;
+            }
+            case INJECT_KEY: {
+                int display = data.readInt(), key = data.readInt();
+                boolean ok = injectKey(display, key);
+                if (reply != null) { reply.writeNoException(); reply.writeInt(ok ? 1 : 0); }
                 return true;
             }
             case IME_POLICY: {

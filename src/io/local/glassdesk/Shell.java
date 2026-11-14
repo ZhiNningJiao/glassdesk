@@ -201,6 +201,60 @@ final class Shell {
     }
 
     /**
+     * App 窗口的虚拟屏上：从手机挪过来的任务会是「全屏 + 旧小窗尺寸」，缩在一角。
+     * 和拔眼镜修窗口同一套：改小窗 → 拉满这块屏 → 改回全屏。已经铺满的不动。
+     * @return true = 铺满了（本来就满或修好了）
+     */
+    static boolean fillDisplay(String pkg, int displayId, int w, int h) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            StuckTask t = taskOn(pkg, displayId);
+            if (t == null) return false;
+            Rect b = t.bounds;
+            if (b.left == 0 && b.top == 0 && b.right == w && b.bottom == h) return true;
+            if (!safe(t.component)) return false;
+            Log.i(TAG, "fill " + t + " on display " + displayId);
+            run("am start --display " + displayId + " --windowingMode 5 -n " + t.component);
+            sleep(300);
+            run("am task resize " + t.taskId + " 0 0 " + w + " " + h);
+            sleep(300);
+            run("am start --display " + displayId + " --windowingMode 1 -n " + t.component);
+            sleep(400);
+        }
+        StuckTask t = taskOn(pkg, displayId);
+        return t != null && t.bounds.left == 0 && t.bounds.top == 0 && t.bounds.right == w && t.bounds.bottom == h;
+    }
+
+    /** 某块屏上某个包的任务（第一个） */
+    static StuckTask taskOn(String pkg, int displayId) {
+        String out = run("am stack list");
+        if (out == null) return null;
+        StuckTask cur = null;
+        int disp = -1;
+        for (String line : out.split("\n")) {
+            Matcher m = ROOT.matcher(line);
+            if (m.find()) {
+                cur = new StuckTask();
+                cur.rootId = Integer.parseInt(m.group(1));
+                cur.bounds.set(Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3)),
+                        Integer.parseInt(m.group(4)), Integer.parseInt(m.group(5)));
+                disp = Integer.parseInt(m.group(6));
+                continue;
+            }
+            Matcher tm = TASK.matcher(line);
+            if (tm.find() && cur != null) {
+                if (disp == displayId && pkg.equals(tm.group(2))) {
+                    cur.taskId = Integer.parseInt(tm.group(1));
+                    cur.pkg = tm.group(2);
+                    cur.component = cur.pkg + "/" + tm.group(3);
+                    return cur;
+                }
+                cur = null;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 不关掉 App 地修好一个卡尺寸的任务（ColorOS 16.0.9 上用 adb 验证过的组合）：
      * 改成手机上的小窗 → 小窗拉满手机竖屏 → 改回全屏。修不好才从多任务里移除（相当于你划掉它）。
      * 已知限制：修好的任务会记着「手机竖屏整屏」这个尺寸（系统只有标题栏的最大化键能清掉它，shell 清不掉：
