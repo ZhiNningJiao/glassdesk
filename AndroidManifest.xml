@@ -73,6 +73,19 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
+        <!-- 下拉快捷开关「眼镜模式」：像飞行模式一样的总开关 -->
+        <service
+            android:name=".ModeTile"
+            android:exported="true"
+            android:label="眼镜模式"
+            android:icon="@android:drawable/ic_menu_view"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
+        </service>
+
         <service
             android:name=".GlassService"
             android:exported="true"

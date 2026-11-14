@@ -191,19 +191,45 @@ public class LauncherActivity extends Activity {
 
     private static String norm(String s) { return s == null ? "" : s.replaceAll("\\s+", "").toLowerCase(Locale.ROOT); }
 
+    /**
+     * App 名字和图标都在后台线程读，读完再刷新界面。
+     * 以前在主线程读：ColorOS 的主题图标单个就慢，一百多个加起来卡住 10 秒，
+     * 和触控板同一个主线程，你一碰手机就 5 秒无响应（ANR），系统把 GlassDesk 杀掉，无障碍服务也不会再自己起来。
+     */
+    private boolean appsLoading;
+
     private void loadApps() {
+        if (appsLoading) return;
+        appsLoading = true;
         PackageManager pm = getPackageManager();
-        Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        for (ResolveInfo ri : pm.queryIntentActivities(i, 0)) {
-            if (getPackageName().equals(ri.activityInfo.packageName)) continue;
-            AppEntry e = new AppEntry();
-            e.ri = ri;
-            e.label = String.valueOf(ri.loadLabel(pm));
-            e.cn = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
-            allApps.add(e);
-            byLabel.put(norm(e.label), e);
-        }
-        allApps.sort((a, c) -> a.label.compareToIgnoreCase(c.label));
+        String self = getPackageName();
+        new Thread(() -> {
+            List<AppEntry> list = new ArrayList<>();
+            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            for (ResolveInfo ri : pm.queryIntentActivities(i, 0)) {
+                if (self.equals(ri.activityInfo.packageName)) continue;
+                AppEntry e = new AppEntry();
+                e.ri = ri;
+                e.label = String.valueOf(ri.loadLabel(pm));
+                e.cn = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
+                list.add(e);
+            }
+            list.sort((a, c) -> a.label.compareToIgnoreCase(c.label));
+            h.post(() -> {                                   // 先出名字（图标位置空着）
+                allApps.clear();
+                allApps.addAll(list);
+                byLabel.clear();
+                for (AppEntry e : list) byLabel.put(norm(e.label), e);
+                if (!isDestroyed()) buildCategories();
+            });
+            for (AppEntry e : list) {
+                try { e.icon = e.ri.loadIcon(pm); } catch (Exception ignored) { }
+            }
+            h.post(() -> {                                   // 图标齐了再刷新一次
+                appsLoading = false;
+                if (!isDestroyed()) buildCategories();
+            });
+        }, "glassdesk-apps").start();
     }
 
     private List<AppEntry> resolve(List<String> labels, Set<AppEntry> used) {
@@ -358,7 +384,6 @@ public class LauncherActivity extends Activity {
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(dp(6), dp(6), dp(6), dp(6));
         ImageView iv = new ImageView(this);
-        if (e.icon == null) e.icon = e.ri.loadIcon(getPackageManager());
         iv.setImageDrawable(e.icon);
         cell.addView(iv, new LinearLayout.LayoutParams(dp(iconDp), dp(iconDp)));
         TextView tv = label(e.label, 12, TXT);
@@ -386,7 +411,6 @@ public class LauncherActivity extends Activity {
         g.setBackground(bg);
         for (int i = 0; i < Math.min(4, apps.size()); i++) {
             AppEntry e = apps.get(i);
-            if (e.icon == null) e.icon = e.ri.loadIcon(getPackageManager());
             ImageView iv = new ImageView(this);
             iv.setImageDrawable(e.icon);
             android.widget.GridLayout.LayoutParams lp = new android.widget.GridLayout.LayoutParams();
@@ -562,7 +586,6 @@ public class LauncherActivity extends Activity {
             iv = (ImageView) tag[0];
             tv = (TextView) tag[1];
             AppEntry e = shown.get(pos);
-            if (e.icon == null) e.icon = e.ri.loadIcon(getPackageManager());
             iv.setImageDrawable(e.icon);
             tv.setText(e.label);
             return cell;

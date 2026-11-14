@@ -14,7 +14,7 @@ import android.widget.TextView;
 /** 状态页：权限是否齐、眼镜状态、上次窗口记录，加几个手动按钮。 */
 public class MainActivity extends Activity {
     private TextView status;
-    private Button setupBtn, mirrorBtn;
+    private Button setupBtn, mirrorBtn, modeBtn;
 
     // ---------------- 映射到眼镜的 App ----------------
     //  这些 App 在眼镜上画得不对（比如微信按手机的 480 dpi 画，放大三倍），改成留在手机上跑、把手机画面映射过去。
@@ -119,15 +119,22 @@ public class MainActivity extends Activity {
 
         setupBtn = addButton(col, "", this::runWizard);
         mirrorBtn = addButton(col, "", this::pickMirrorApps);
-        addButton(col, "退出眼镜模式（撤黑屏、停掉自动操作，重新插拔眼镜恢复）", () -> {
+        modeBtn = addButton(col, "", () -> {
             GlassService s = GlassService.instance;
-            if (s != null) s.exitGlassesMode();
+            if (s != null) s.setModeOn(!ModeTile.modeOn(this));
+            else getSharedPreferences("glassdesk", MODE_PRIVATE).edit().putBoolean("mode_on", !ModeTile.modeOn(this)).apply();
+            ModeTile.refresh(this);
             refresh();
         });
-        addButton(col, "重新进入眼镜模式", () -> {
-            GlassService s = GlassService.instance;
-            if (s != null) s.reenterGlassesMode();
-            refresh();
+        addButton(col, "把「眼镜模式」开关加到下拉快捷栏", () -> {
+            try {
+                getSystemService(android.app.StatusBarManager.class).requestAddTileService(
+                        new android.content.ComponentName(this, ModeTile.class), "眼镜模式",
+                        android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_view),
+                        getMainExecutor(), r -> { });
+            } catch (Exception e) {
+                android.widget.Toast.makeText(this, "请在下拉快捷栏的编辑里手动添加「眼镜模式」", android.widget.Toast.LENGTH_LONG).show();
+            }
         });
         addButton(col, "在眼镜上恢复上次的窗口", () -> {
             GlassService s = GlassService.instance;
@@ -181,6 +188,7 @@ public class MainActivity extends Activity {
         setupBtn.setText(missing.isEmpty() ? "✅ 权限都已就绪"
                 : "一键设置：还差 " + String.join("、", missing) + "（每页拨一个开关、按返回，自动跳下一项）");
         setupBtn.setEnabled(!missing.isEmpty());
+        modeBtn.setText(ModeTile.modeOn(this) ? "眼镜模式：开（点这里关闭，手机马上恢复原样）" : "眼镜模式：关（点这里打开）");
         StringBuilder mm = new StringBuilder();
         for (String p : mirrorSet()) { if (mm.length() > 0) mm.append("、"); mm.append(label(p)); }
         mirrorBtn.setText("映射到眼镜的 App：" + (mm.length() == 0 ? "无" : mm) + "（点此修改）");
@@ -191,7 +199,7 @@ public class MainActivity extends Activity {
         sb.append("通知权限：").append(notifOk() ? "✅" : "❌").append('\n');
         if (s != null) {
             sb.append("眼镜：").append(s.glassesId() == -1 ? "未连接" : "display " + s.glassesId()
-                    + (s.exited() ? "（已退出眼镜模式）" : "")).append('\n');
+                    + (s.exited() ? "（眼镜模式关着）" : "")).append('\n');
             sb.append("黑屏：").append(s.blackoutOn() ? "开" : "关").append('\n');
             sb.append("最近：").append(s.lastEvent).append('\n');
         }

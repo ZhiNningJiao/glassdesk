@@ -24,6 +24,8 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback, 
     private SurfaceView sv;
     private FrameLayout root;
     private DisplayManager dm;
+    private TextView rotateHint;
+    private boolean phoneLandscape;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -39,6 +41,20 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback, 
         hint.setTextColor(0xFF666666);
         hint.setTextSize(12);
         root.addView(hint, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
+        // 手机被 App 转成横屏（抖音全屏）：你还竖着拿的话，划的方向全错了，提示一下
+        rotateHint = new TextView(this);
+        rotateHint.setText("手机横屏了 · 把手机横过来拿，划动方向才对");
+        rotateHint.setTextColor(Color.WHITE);
+        rotateHint.setTextSize(18);
+        rotateHint.setPadding(32, 16, 32, 16);
+        android.graphics.drawable.GradientDrawable hb = new android.graphics.drawable.GradientDrawable();
+        hb.setCornerRadius(24);
+        hb.setColor(0xCC000000);
+        rotateHint.setBackground(hb);
+        rotateHint.setVisibility(android.view.View.GONE);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        hlp.topMargin = 40;
+        root.addView(rotateHint, hlp);
         setContentView(root);
         dm.registerDisplayListener(this, null);
         root.post(this::layoutMirror);
@@ -66,7 +82,17 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback, 
     }
 
     @Override public void onDisplayChanged(int id) {
-        if (id == Display.DEFAULT_DISPLAY) root.post(this::layoutMirror);   // 手机转横/转竖
+        if (id != Display.DEFAULT_DISPLAY) return;
+        root.post(this::layoutMirror);                       // 手机转横/转竖
+        Display phone = dm.getDisplay(Display.DEFAULT_DISPLAY);
+        Point p = new Point();
+        if (phone != null) phone.getRealSize(p);
+        boolean land = p.x > p.y;
+        if (land && !phoneLandscape) {
+            rotateHint.setVisibility(android.view.View.VISIBLE);
+            root.postDelayed(() -> rotateHint.setVisibility(android.view.View.GONE), 3500);
+        }
+        phoneLandscape = land;
     }
     @Override public void onDisplayAdded(int id) { }
     @Override public void onDisplayRemoved(int id) { }
