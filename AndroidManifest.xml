@@ -75,6 +75,12 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
+        <!-- shell 小服务（ShellServer）把它的 binder 交到这里；只收 shell 身份交来的（见 ServerBridge） -->
+        <provider
+            android:name=".ServerBridge"
+            android:authorities="io.local.glassdesk.server"
+            android:exported="true" />
+
         <!-- 下拉快捷开关「眼镜模式」：像飞行模式一样的总开关 -->
         <service
             android:name=".ModeTile"

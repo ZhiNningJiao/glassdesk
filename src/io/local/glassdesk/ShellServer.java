@@ -1,0 +1,257 @@
+package io.local.glassdesk;
+
+import android.content.AttributionSource;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.hardware.display.VirtualDisplay;
+import android.hardware.display.VirtualDisplayConfig;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.SystemClock;
+import android.util.Log;
+import android.util.SparseArray;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+
+import java.lang.reflect.Method;
+
+/**
+ * GlassDesk 的 shell 小服务：GlassDesk 通过本机 adb（AdbClient）以 shell 身份启动它
+ *   CLASSPATH=<GlassDesk 的 apk> app_process /system/bin io.local.glassdesk.ShellServer <GlassDesk 的 uid>
+ * 它做 shell 能做、普通 App 做不到的三件事：注入鼠标/触摸事件（指定屏）、建可以开别的 App 的虚拟屏、设虚拟屏的输入法策略。
+ *
+ * 和 GlassDesk 之间用 binder：启动后把自己的 binder 交给 GlassDesk 的 ServerBridge（ContentProvider.call，
+ * 只认 shell 身份交来的），GlassDesk 回一个自己的 binder；GlassDesk 进程一没（linkToDeath），这里马上退出。
+ * 每次调用都检查对方 uid = GlassDesk，别的 App 拿不到也用不了。
+ * 插拔眼镜时 adb 服务重启会把它清掉——GlassDesk 发现 binder 死了，等端口回来再拉起一个。
+ */
+public final class ShellServer extends Binder {
+    static final String TAG = "GlassDesk.Server";
+    static final String DESCRIPTOR = "io.local.glassdesk.IShellServer";
+    static final String AUTHORITY = "io.local.glassdesk.server";
+    static final int PING = 1, INJECT = 2, CREATE_DISPLAY = 3, RESIZE_DISPLAY = 4, SET_SURFACE = 5, RELEASE_DISPLAY = 6,
+            IME_POLICY = 7;
+    /** INJECT 的 kind */
+    static final int KIND_MOUSE = 0, KIND_TOUCH = 1;
+
+    private final int clientUid;
+    private final SparseArray<VirtualDisplay> displays = new SparseArray<>();
+    private Object inputManager;
+    private Method injectMethod, setDisplayId;
+
+    private ShellServer(int clientUid) {
+        this.clientUid = clientUid;
+        attachInterface(null, DESCRIPTOR);
+    }
+
+    public static void main(String[] args) {
+        int uid = Integer.parseInt(args[0]);
+        Looper.prepareMainLooper();
+        ShellServer s = new ShellServer(uid);
+        try {
+            s.initInput();
+        } catch (Throwable t) {
+            Log.w(TAG, "input init failed " + t);
+        }
+        if (!s.handOver()) { Log.w(TAG, "GlassDesk 没收下 binder，退出"); System.exit(0); }
+        Log.i(TAG, "running as uid " + android.os.Process.myUid() + " for client " + uid);
+        Looper.loop();
+    }
+
+    /** 把 binder 交给 GlassDesk 的 ServerBridge；收下就盯着 GlassDesk，它没了这里也退出 */
+    private boolean handOver() {
+        try {
+            Object am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null);
+            IBinder token = new Binder();
+            Method get = am.getClass().getMethod("getContentProviderExternal", String.class, int.class, IBinder.class, String.class);
+            Object holder = get.invoke(am, AUTHORITY, 0, token, "glassdesk-server");
+            if (holder == null) return false;
+            Object provider = holder.getClass().getField("provider").get(holder);
+            Bundle extras = new Bundle();
+            extras.putBinder("binder", this);
+            AttributionSource src = new AttributionSource.Builder(android.os.Process.myUid()).setPackageName("com.android.shell").build();
+            Method call = provider.getClass().getMethod("call", AttributionSource.class, String.class, String.class, String.class, Bundle.class);
+            Bundle reply = (Bundle) call.invoke(provider, src, AUTHORITY, "sendBinder", null, extras);
+            try {
+                am.getClass().getMethod("removeContentProviderExternalAsUser", String.class, IBinder.class, int.class)
+                        .invoke(am, AUTHORITY, token, 0);
+            } catch (Throwable ignored) { }
+            if (reply == null || !reply.getBoolean("accepted")) return false;
+            IBinder client = reply.getBinder("client");
+            if (client == null) return false;
+            client.linkToDeath(() -> { Log.i(TAG, "GlassDesk 没了，退出"); System.exit(0); }, 0);
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "hand over failed", t);
+            return false;
+        }
+    }
+
+    // ---------------- 注入 ----------------
+
+    private void initInput() throws Exception {
+        try {
+            Class<?> g = Class.forName("android.hardware.input.InputManagerGlobal");
+            inputManager = g.getMethod("getInstance").invoke(null);
+        } catch (ClassNotFoundException e) {
+            inputManager = Class.forName("android.hardware.input.InputManager").getMethod("getInstance").invoke(null);
+        }
+        injectMethod = inputManager.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+        setDisplayId = MotionEvent.class.getMethod("setDisplayId", int.class);
+    }
+
+    private boolean inject(int displayId, int kind, int action, float x, float y, int buttons, float vscroll, float hscroll,
+                           long downTime) {
+        if (injectMethod == null) return false;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent.PointerProperties pp = new MotionEvent.PointerProperties();
+        pp.id = 0;
+        pp.toolType = kind == KIND_MOUSE ? MotionEvent.TOOL_TYPE_MOUSE : MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords pc = new MotionEvent.PointerCoords();
+        pc.x = x;
+        pc.y = y;
+        pc.pressure = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_HOVER_MOVE ? 0f : 1f;
+        pc.size = 1f;
+        if (vscroll != 0) pc.setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll);
+        if (hscroll != 0) pc.setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll);
+        int source = kind == KIND_MOUSE ? InputDevice.SOURCE_MOUSE : InputDevice.SOURCE_TOUCHSCREEN;
+        MotionEvent e = MotionEvent.obtain(downTime == 0 ? now : downTime, now, action, 1,
+                new MotionEvent.PointerProperties[]{pp}, new MotionEvent.PointerCoords[]{pc},
+                0, buttons, 1f, 1f, 0, 0, source, 0);
+        if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+            // 鼠标点击 = DOWN、BUTTON_PRESS、BUTTON_RELEASE、UP 四个事件，后两个要带上是哪个键（隐藏接口）
+            try { MotionEvent.class.getMethod("setActionButton", int.class).invoke(e, MotionEvent.BUTTON_PRIMARY); }
+            catch (Throwable ignored) { }
+        }
+        try {
+            setDisplayId.invoke(e, displayId);
+            return (boolean) injectMethod.invoke(inputManager, e, 0);   // 0 = INJECT_INPUT_EVENT_MODE_ASYNC
+        } catch (Throwable t) {
+            Log.w(TAG, "inject failed " + t);
+            return false;
+        } finally {
+            e.recycle();
+        }
+    }
+
+    // ---------------- 虚拟屏 ----------------
+    //  和 scrcpy 的 --new-display 一样的标志：公开 + 只放自己的内容 + 能触摸 + 受信任（能开别的 App、显示输入法）。
+    //  不加 DESTROY_CONTENT_ON_REMOVAL：窗口关掉时上面的 App 回到手机，不被关掉。
+
+    static final int FLAG_PUBLIC = 1, FLAG_OWN_CONTENT_ONLY = 1 << 3, FLAG_SUPPORTS_TOUCH = 1 << 6,
+            FLAG_ROTATES_WITH_CONTENT = 1 << 7, FLAG_TRUSTED = 1 << 10, FLAG_OWN_DISPLAY_GROUP = 1 << 11,
+            FLAG_ALWAYS_UNLOCKED = 1 << 12, FLAG_TOUCH_FEEDBACK_DISABLED = 1 << 13, FLAG_OWN_FOCUS = 1 << 14;
+
+    /** DisplayManagerGlobal 只用 context 取包名 */
+    private static final class ShellContext extends ContextWrapper {
+        ShellContext() { super(null); }
+        @Override public String getPackageName() { return "com.android.shell"; }
+        @Override public String getOpPackageName() { return "com.android.shell"; }
+    }
+
+    private int createDisplay(String name, int w, int h, int dpi, Surface surface) {
+        try {
+            int flags = FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH | FLAG_ROTATES_WITH_CONTENT | FLAG_TRUSTED
+                    | FLAG_OWN_DISPLAY_GROUP | FLAG_ALWAYS_UNLOCKED | FLAG_TOUCH_FEEDBACK_DISABLED | FLAG_OWN_FOCUS;
+            VirtualDisplayConfig cfg = new VirtualDisplayConfig.Builder(name, w, h, dpi).setFlags(flags).setSurface(surface).build();
+            Class<?> g = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = g.getMethod("getInstance").invoke(null);
+            Method m = g.getMethod("createVirtualDisplay", Context.class, android.media.projection.MediaProjection.class,
+                    VirtualDisplayConfig.class, VirtualDisplay.Callback.class, java.util.concurrent.Executor.class);
+            VirtualDisplay vd = (VirtualDisplay) m.invoke(dmg, new ShellContext(), null, cfg, null, null);
+            if (vd == null || vd.getDisplay() == null) return -1;
+            int id = vd.getDisplay().getDisplayId();
+            displays.put(id, vd);
+            Log.i(TAG, "virtual display " + id + " " + w + "x" + h + "@" + dpi);
+            return id;
+        } catch (Throwable t) {
+            Log.e(TAG, "create display failed", t);
+            return -1;
+        }
+    }
+
+    private boolean setImePolicy(int displayId, int policy) {
+        try {
+            Object wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null);
+            wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, displayId, policy);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "ime policy failed " + t);
+            return false;
+        }
+    }
+
+    // ---------------- binder ----------------
+
+    @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+        if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION) {
+            try { return super.onTransact(code, data, reply, flags); } catch (Exception e) { return false; }
+        }
+        if (Binder.getCallingUid() != clientUid) { Log.w(TAG, "拒绝 uid " + Binder.getCallingUid()); return false; }
+        data.enforceInterface(DESCRIPTOR);
+        switch (code) {
+            case PING:
+                reply.writeNoException();
+                reply.writeInt(1);
+                return true;
+            case INJECT: {
+                int display = data.readInt(), kind = data.readInt(), action = data.readInt();
+                float x = data.readFloat(), y = data.readFloat();
+                int buttons = data.readInt();
+                float vs = data.readFloat(), hs = data.readFloat();
+                long down = data.readLong();
+                boolean ok = inject(display, kind, action, x, y, buttons, vs, hs, down);
+                if (reply != null) { reply.writeNoException(); reply.writeInt(ok ? 1 : 0); }
+                return true;
+            }
+            case CREATE_DISPLAY: {
+                String name = data.readString();
+                int w = data.readInt(), h = data.readInt(), dpi = data.readInt();
+                Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                int id = createDisplay(name, w, h, dpi, s);
+                if (id >= 0) setImePolicy(id, 0);              // 0 = DISPLAY_IME_POLICY_LOCAL：键盘画在这块屏上
+                reply.writeNoException();
+                reply.writeInt(id);
+                return true;
+            }
+            case RESIZE_DISPLAY: {
+                int id = data.readInt(), w = data.readInt(), h = data.readInt(), dpi = data.readInt();
+                VirtualDisplay vd = displays.get(id);
+                if (vd != null) vd.resize(w, h, dpi);
+                reply.writeNoException();
+                reply.writeInt(vd != null ? 1 : 0);
+                return true;
+            }
+            case SET_SURFACE: {
+                int id = data.readInt();
+                Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                VirtualDisplay vd = displays.get(id);
+                if (vd != null) vd.setSurface(s);
+                reply.writeNoException();
+                reply.writeInt(vd != null ? 1 : 0);
+                return true;
+            }
+            case RELEASE_DISPLAY: {
+                int id = data.readInt();
+                VirtualDisplay vd = displays.get(id);
+                if (vd != null) { vd.release(); displays.remove(id); }
+                reply.writeNoException();
+                reply.writeInt(vd != null ? 1 : 0);
+                return true;
+            }
+            case IME_POLICY: {
+                int id = data.readInt(), policy = data.readInt();
+                boolean ok = setImePolicy(id, policy);
+                reply.writeNoException();
+                reply.writeInt(ok ? 1 : 0);
+                return true;
+            }
+        }
+        return false;
+    }
+}

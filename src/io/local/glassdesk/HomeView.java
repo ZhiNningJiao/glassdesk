@@ -469,6 +469,21 @@ final class HomeView {
             return r;
         }
 
+        /** 鼠标滚轮（触控板双指滑）：上下滚也翻页，停下 0.2 秒后吸附到整页 */
+        @Override public boolean onGenericMotionEvent(MotionEvent e) {
+            if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+                float v = e.getAxisValue(MotionEvent.AXIS_VSCROLL), hz = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                float unit = ViewConfiguration.get(getContext()).getScaledHorizontalScrollFactor();
+                scrollBy(Math.round((hz - v) * unit), 0);
+                removeCallbacks(snapLater);
+                postDelayed(snapLater, 200);
+                return true;
+            }
+            return super.onGenericMotionEvent(e);
+        }
+
+        private final Runnable snapLater = this::snap;
+
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { downX = e.getX(); downY = e.getY(); flung = false; }
             MotionEvent m = map(e);

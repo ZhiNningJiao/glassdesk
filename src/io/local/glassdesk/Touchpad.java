@@ -278,6 +278,11 @@ final class Touchpad {
         startGyro();
         if (d != null) showPill(d);
         dock = new Dock(svc, this, d, screenH);
+        if (d != null) {
+            try { wheelUnit = android.view.ViewConfiguration.get(svc.createDisplayContext(d)).getScaledVerticalScrollFactor(); }
+            catch (Exception ignored) { }
+            if (wheelUnit < 8) wheelUnit = 64f;
+        }
         h.postDelayed(() -> showHint((gyroOn ? "陀螺仪模式" : "触控板模式") + " · 四指轻点切换 · 光标移到最底边呼出任务栏"), 800);
     }
 
@@ -546,6 +551,59 @@ final class Touchpad {
         pointerLp.y = Math.round(py);
         if (pointer != null && pointer.isAttachedToWindow()) pointerWm.updateViewLayout(pointer, pointerLp);
         if (dock != null && recents == null) dock.onPointer(px, py);
+        hover();
+    }
+
+    // ---------------- 真鼠标（shell 小服务在跑时） ----------------
+    //  光标移动 = 鼠标悬停（网页的悬停菜单、提示、链接高亮都有了）；双指滑 = 鼠标滚轮（上下左右，松手带惯性）。
+    //  点击、按住拖拽还是原来的手势注入，手感不变。小服务不在时全部退回手势注入。
+
+    private long lastHover;
+    private float wheelUnit = 64f;
+    private float wheelVx, wheelVy;
+    private long lastWheelAt;
+    private boolean wheeling;
+
+    private boolean mouse() { return Server.alive(); }
+
+    private void hover() {
+        if (!mouse() || holding || maxFingers >= 2) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastHover < 12) return;
+        lastHover = now;
+        Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_HOVER_MOVE, px, py, 0, 0, 0, 0);
+    }
+
+    /** 双指位移 → 滚轮。和触屏一样「内容跟着手指走」 */
+    private void wheel(float dx, float dy) {
+        long now = SystemClock.uptimeMillis();
+        long dt = Math.max(1, now - lastWheelAt);
+        lastWheelAt = now;
+        float vx = dx / dt, vy = dy / dt;
+        wheelVx = wheelVx * 0.6f + vx * 0.4f;
+        wheelVy = wheelVy * 0.6f + vy * 0.4f;
+        sendWheel(dx, dy);
+    }
+
+    private void sendWheel(float dx, float dy) {
+        float vs = dy * SCROLL_GAIN / wheelUnit, hs = -dx * SCROLL_GAIN / wheelUnit;
+        if (Math.abs(vs) < 0.01f && Math.abs(hs) < 0.01f) return;
+        Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_SCROLL, px, py, 0, vs, hs, 0);
+    }
+
+    private final Runnable inertia = new Runnable() {
+        @Override public void run() {
+            wheelVx *= 0.93f;
+            wheelVy *= 0.93f;
+            if (Math.abs(wheelVx) < 0.04f && Math.abs(wheelVy) < 0.04f) { wheeling = false; return; }
+            sendWheel(wheelVx * 16, wheelVy * 16);
+            h.postDelayed(this, 16);
+        }
+    };
+
+    private void stopInertia() {
+        h.removeCallbacks(inertia);
+        wheeling = false;
     }
 
     /** 新的无障碍层（多任务、任务栏）盖上来之后，把光标窗口重新挂一次，保持在最上面 */
@@ -635,6 +693,7 @@ final class Touchpad {
     boolean onTouch(MotionEvent e) {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                stopInertia();
                 maxFingers = 1;
                 downTime = SystemClock.uptimeMillis();
                 lastX = e.getX();
@@ -699,7 +758,7 @@ final class Touchpad {
                     if (holding && !scrolling) { hx = px; hy = py; pumpHold(); }
                 } else if (n == 2) {
                     float c1 = cx(e), c2 = cy(e), d = dist(e);
-                    float dy = c2 - lastCy;
+                    float dy = c2 - lastCy, dxc = c1 - lastCx;
                     totalMove += Math.abs(c1 - lastCx) + Math.abs(dy) + Math.abs(d - lastDist);
                     lastCx = c1;
                     lastCy = c2;
@@ -711,7 +770,10 @@ final class Touchpad {
                         else if (dCen > 35) twoMode = TWO_SCROLL;
                     }
                     if (twoMode != TWO_UNDECIDED) h.removeCallbacks(twoHold);
-                    if (twoMode == TWO_SCROLL) {
+                    if (twoMode == TWO_SCROLL && (wheeling || (!holding && mouse()))) {
+                        if (!wheeling) { wheeling = true; wheelVx = wheelVy = 0; lastWheelAt = SystemClock.uptimeMillis(); }
+                        wheel(dxc, dy);
+                    } else if (twoMode == TWO_SCROLL) {
                         // 跟手滚动：在光标处按下一根注入手指，跟着双指的位移连续拖（像直接在触屏上划）
                         if (!holding && !gestureInFlight) startInjected(px, clamp(py, 12, screenH - 12), true);
                         if (holding && scrolling) {
@@ -756,6 +818,8 @@ final class Touchpad {
                     } else if (tap) {
                         haptic(HapticFeedbackConstants.KEYBOARD_TAP);
                         svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+                    } else if (twoMode == TWO_SCROLL && wheeling) {
+                        h.post(inertia);                     // 松手后按最后的速度再滑一会儿
                     } else if (twoMode == TWO_SCROLL) {
                         endHold();
                     } else if (twoMode == TWO_PINCH) {

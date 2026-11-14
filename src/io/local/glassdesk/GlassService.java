@@ -87,6 +87,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_FORGET = "io.local.glassdesk.FORGET";
     /** 调试：手机停在桌面时立刻读一次桌面布局（只读，不点） */
     static final String ACTION_HOMESYNC = "io.local.glassdesk.HOMESYNC";
+    /** 调试：拉起 shell 小服务，ping，建一块测试虚拟屏再释放 */
+    static final String ACTION_SERVERTEST = "io.local.glassdesk.SERVERTEST";
+    /** 调试：经小服务往眼镜注入一个鼠标事件。--ei action 8(滚轮)/7(悬停) --ef x --ef y --ef vs --ef hs */
+    static final String ACTION_INJECT = "io.local.glassdesk.INJECT";
     /** tools/enhance.sh 跑完后发：马上重新查一次本机 adb 端口 */
     static final String ACTION_ADBCHECK = "io.local.glassdesk.ADBCHECK";
     /** 映射通知里的「结束映射」 */
@@ -152,6 +156,25 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_ADBTRUST.equals(a)) {
                 if (blackoutOn()) setBlackoutByUser(false);
                 new Thread(() -> Log.i(TAG, "adb trust → " + Shell.trustAdb()), "glassdesk-trust").start();
+            } else if (ACTION_INJECT.equals(a)) {
+                int d = i.getIntExtra("display", glassesId);
+                boolean ok = Server.inject(d, ShellServer.KIND_MOUSE, i.getIntExtra("action", MotionEvent.ACTION_SCROLL),
+                        i.getFloatExtra("x", 960), i.getFloatExtra("y", 540), 0, i.getFloatExtra("vs", 0), i.getFloatExtra("hs", 0), 0);
+                Log.i(TAG, "inject → " + ok + " on " + d);
+            } else if (ACTION_SERVERTEST.equals(a)) {
+                new Thread(() -> {
+                    long t0 = System.currentTimeMillis();
+                    boolean up = Server.ensure(GlassService.this, 8000);
+                    long t1 = System.currentTimeMillis();
+                    boolean ping = up && Server.ping();
+                    android.media.ImageReader ir = android.media.ImageReader.newInstance(400, 800, android.graphics.PixelFormat.RGBA_8888, 2);
+                    int id = up ? Server.createDisplay("GlassDeskTest", 400, 800, 200, ir.getSurface()) : -1;
+                    // 建完别马上释放：ColorOS 的 SystemUI 会异步往新屏上加返回手势视图，屏没了它会崩（2026-11-14 踩过）
+                    try { Thread.sleep(5000); } catch (InterruptedException ignored) { }
+                    boolean rel = id >= 0 && Server.releaseDisplay(id);
+                    ir.close();
+                    logEvent("servertest up=" + up + " (" + (t1 - t0) + "ms) ping=" + ping + " display=" + id + " released=" + rel);
+                }, "glassdesk-servertest").start();
             } else if (ACTION_HOMESYNC.equals(a)) {
                 if (folders != null) folders.syncLayoutNow();
             } else if (ACTION_FORGET.equals(a)) {
@@ -296,6 +319,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Shell.refreshAdb(() -> h.post(() -> { if (Shell.ready() && !directTouch) setTouchDots(false); }));
         h.removeCallbacks(adbWatch);
         h.postDelayed(adbWatch, 5_000);
+        Server.setOnDeath(() -> h.post(() -> { if (glassesId != -1 && !exited()) ensureServerLater(2500); }));
+        startWatchdog();
         ModeTile.refresh(this);
         dm = getSystemService(DisplayManager.class);
         if (folders == null) folders = new FolderSync(this);
@@ -330,6 +355,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_OPEN);
         f.addAction(ACTION_FORGET);
         f.addAction(ACTION_HOMESYNC);
+        f.addAction(ACTION_SERVERTEST);
+        f.addAction(ACTION_INJECT);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
@@ -432,12 +459,14 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (!simGlasses() && !key.equals(prefs().getString("black_off", ""))) showBlackout();
         showModeNotification();
         if (already) {
+            ensureServerLater(1500);
             unparkMirror();
             lastEvent = "服务重连，沿用这次插入的状态";
             Log.i(TAG, lastEvent + " " + key);
             return;
         }
         prefs().edit().putString("entered", key).apply();
+        ensureServerLater(3000);                     // 插眼镜时 adb 服务会重启一次，等它稳了再拉小服务
         unparkMirror();
         plugAt = System.currentTimeMillis();
         plugBattery = batteryPct();
@@ -498,6 +527,62 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 .build();
         try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_MODE, n); }
         catch (Exception e) { Log.w(TAG, "mode notification failed " + e); }
+    }
+
+    // ---------------- 主线程看门狗 ----------------
+    //  触控板、无障碍事件、悬浮层都在主线程：它卡住 = 整个眼镜模式没反应。卡超过 5 秒就把卡在哪写进事件日志。
+
+    private static volatile long mainBeat = android.os.SystemClock.uptimeMillis();
+    private static volatile boolean watchdogStarted;
+
+    private void startWatchdog() {
+        if (watchdogStarted) return;
+        watchdogStarted = true;
+        Thread t = new Thread(() -> {
+            boolean reported = false;
+            while (true) {
+                if (glassesId == -1) {                    // 不插眼镜时不唤醒主线程（省电，也免得被当成后台耗电）
+                    try { Thread.sleep(5000); } catch (InterruptedException e) { return; }
+                    mainBeat = android.os.SystemClock.uptimeMillis();
+                    continue;
+                }
+                h.post(() -> mainBeat = android.os.SystemClock.uptimeMillis());
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                long late = android.os.SystemClock.uptimeMillis() - mainBeat;
+                if (late > 5000 && !reported) {
+                    reported = true;
+                    StringBuilder sb = new StringBuilder("主线程卡住 " + late + "ms：");
+                    for (StackTraceElement el : Looper.getMainLooper().getThread().getStackTrace()) sb.append("\n    at ").append(el);
+                    logEvent(sb.toString());
+                } else if (late < 3000) {
+                    reported = false;
+                }
+            }
+        }, "glassdesk-watchdog");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ---------------- shell 小服务（真鼠标、虚拟屏） ----------------
+    //  插着眼镜时保持它在跑：插拔眼镜时 adb 服务重启会把它清掉，Server 发现后回调这里，等端口回来再拉。
+
+    private volatile boolean serverStarting;
+
+    void ensureServerLater(long delayMs) {
+        if (!Shell.trusted()) return;
+        h.postDelayed(() -> {
+            if (serverStarting || Server.alive() || glassesId == -1) return;
+            serverStarting = true;
+            new Thread(() -> {
+                try {
+                    Shell.waitAdb(15_000);
+                    boolean ok = Server.ensure(GlassService.this, 6_000);
+                    h.post(() -> logEvent(ok ? "shell 小服务已就绪（真鼠标、虚拟屏可用）" : "shell 小服务没拉起来，触控板用手势模拟"));
+                } finally {
+                    serverStarting = false;
+                }
+            }, "glassdesk-server").start();
+        }, delayMs);
     }
 
     // ---------------- 事件记录和耗电：地铁上出了问题，回家能复盘 ----------------
