@@ -128,7 +128,10 @@ final class Dock {
             clock.setPadding(pad, 0, 0, 0);
             bar.addView(clock);
 
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
+            // 窗口用 WRAP_CONTENT 的话，系统先按「对话框宽度」量，最右边的时钟会被挤成 3px 宽、整条被撑高。
+            // 先按内容自己量出需要的尺寸，再用这个尺寸开窗口。
+            bar.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(bar.getMeasuredWidth(), bar.getMeasuredHeight(),
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT);
@@ -137,8 +140,7 @@ final class Dock {
             lp.setTitle("GlassDeskDock");
             wm = wc.getSystemService(WindowManager.class);
             wm.addView(bar, lp);
-            barHeight = Math.round(icon + 14 * dp);
-            bar.post(() -> { if (bar != null && bar.getHeight() > 0) barHeight = bar.getHeight() + Math.round(6 * dp); });
+            barHeight = bar.getMeasuredHeight() + Math.round(6 * dp);
             touchpad.raisePointer();             // 光标要在任务栏上面
         } catch (Exception e) {
             Log.w(TAG, "dock failed " + e);

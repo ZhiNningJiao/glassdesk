@@ -291,7 +291,19 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Log.i(TAG, "service connected");
     }
 
+    /**
+     * 系统解绑无障碍服务（ColorOS 改权限/设置时会这样，uiautomator 连上时也会）：之后来的是一个新实例，
+     * 它不知道这个实例挂出去的悬浮层。所以走之前把自己的东西都收干净：暗屏层、悬浮球、映射窗口、黑屏、横幅，
+     * 以及还没跑完的定时动作（否则旧实例还会往眼镜上注入点击）。映射会话（MirrorService）留着，新实例接着用。
+     */
     @Override public boolean onUnbind(Intent intent) {
+        Log.i(TAG, "service unbound, cleaning up overlays");
+        h.removeCallbacksAndMessages(null);
+        pendingPhoneLaunch = null;
+        leaveDirectTouch();
+        MirrorActivity ma = MirrorActivity.instance;
+        if (ma != null) ma.finishAndRemoveTask();
+        if (notifs != null) notifs.removeBanner();
         instance = null;
         ModeTile.refresh(this);
         registered = false;
