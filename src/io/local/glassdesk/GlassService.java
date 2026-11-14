@@ -75,6 +75,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_MIRROR = "io.local.glassdesk.MIRROR";
     /** 调试：挪映射工具条。--ei x --ei y（左上角为原点，手机像素） */
     static final String ACTION_BAR = "io.local.glassdesk.BAR";
+    /** 调试：经增强模式跑一条白名单命令，输出写日志。--es cmd "am stack list" */
+    static final String ACTION_SHELLTEST = "io.local.glassdesk.SHELLTEST";
+    /** 调试：增强模式立即修手机上所有卡尺寸的任务（不限包名） */
+    static final String ACTION_REPAIR = "io.local.glassdesk.REPAIR";
     static final String CHANNEL = "glasses";
     static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
 
@@ -98,6 +102,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private final Map<Integer, Rect> fsDone = new HashMap<>();
     /** 眼镜上「不是干净全屏」的 App：拔出时它们会卡尺寸，要提醒 */
     private final Set<String> atRisk = new java.util.LinkedHashSet<>();
+    /** 这次插入期间在眼镜上出现过的 App：拔出后增强模式只修它们，不碰你自己在手机上开的小窗 */
+    private final Set<String> glassesPkgs = new java.util.LinkedHashSet<>();
 
     private final Runnable snapshotTask = this::snapshot;
     private final Runnable riskCheck = this::updateRisk;
@@ -125,6 +131,15 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
                 Log.i(TAG, lastEvent);
                 if (simGlasses()) scan();
+            } else if (ACTION_REPAIR.equals(a)) {
+                repairAfterUnplug(null);
+            } else if (ACTION_SHELLTEST.equals(a)) {
+                String cmd = i.getStringExtra("cmd");
+                new Thread(() -> {
+                    String out = Shell.run(cmd);
+                    Log.i(TAG, "shelltest [" + Shell.status() + "] " + cmd + " → "
+                            + (out == null ? "null" : out.length() > 300 ? out.substring(0, 300) + "…" : out));
+                }, "glassdesk-shelltest").start();
             } else if (ACTION_BAR.equals(a)) {
                 moveMirrorBar(i.getIntExtra("x", 0), i.getIntExtra("y", 0));
             } else if (ACTION_MIRROR.equals(a)) {
@@ -212,6 +227,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     @Override protected void onServiceConnected() {
         instance = this;
+        Shell.init(this);
         ModeTile.refresh(this);
         dm = getSystemService(DisplayManager.class);
         if (folders == null) folders = new FolderSync(this);
@@ -237,8 +253,20 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_SIM);
         f.addAction(ACTION_MIRROR);
         f.addAction(ACTION_BAR);
+        f.addAction(ACTION_SHELLTEST);
+        f.addAction(ACTION_REPAIR);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
+        try {
+            rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(() -> {
+                Log.i(TAG, "Shizuku 在线，增强模式 " + Shell.status());
+                if (Shell.granted() && !prefs().getBoolean("touches_managed", false)) setTouchDots(false);
+            });
+            rikka.shizuku.Shizuku.addRequestPermissionResultListener((code, result) ->
+                    Log.i(TAG, "Shizuku 授权结果 " + (result == android.content.pm.PackageManager.PERMISSION_GRANTED ? "允许" : "拒绝")));
+        } catch (Throwable t) {
+            Log.w(TAG, "Shizuku listener " + t);
+        }
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
                 new android.app.NotificationChannel(CHANNEL, "眼镜模式", android.app.NotificationManager.IMPORTANCE_LOW));
         h.postDelayed(this::scan, 800);
@@ -443,11 +471,39 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (la != null) la.finishAndRemoveTask();
         getSystemService(android.app.NotificationManager.class).cancel(NOTIF_MODE);
         h.removeCallbacks(riskCheck);
-        lastEvent = atRisk.isEmpty() ? "眼镜已拔出" : "眼镜已拔出，可能卡尺寸：" + atRisk;
-        Log.i(TAG, lastEvent);
-        if (!atRisk.isEmpty()) showStuckNotification(new java.util.LinkedHashSet<>(atRisk));
+        Set<String> used = new java.util.LinkedHashSet<>(glassesPkgs);
+        used.addAll(atRisk);
+        Set<String> risky = new java.util.LinkedHashSet<>(atRisk);
         atRisk.clear();
-        h.postDelayed(this::goPhoneHome, 900);
+        glassesPkgs.clear();
+        if (Shell.granted() && !used.isEmpty()) {
+            lastEvent = "眼镜已拔出，增强模式检查窗口";
+            h.postDelayed(() -> repairAfterUnplug(used), 900);
+        } else {
+            lastEvent = risky.isEmpty() ? "眼镜已拔出" : "眼镜已拔出，可能卡尺寸：" + risky;
+            if (!risky.isEmpty()) showStuckNotification(risky);
+            h.postDelayed(this::goPhoneHome, 900);
+        }
+        Log.i(TAG, lastEvent);
+    }
+
+    /** 增强模式：拔出后把从眼镜回来、尺寸不对的任务修好（不关掉 App），修不好的从多任务里移除 */
+    private void repairAfterUnplug(Set<String> pkgs) {
+        Display d0 = dm.getDisplay(Display.DEFAULT_DISPLAY);
+        Point ps = new Point();
+        if (d0 != null) d0.getRealSize(ps); else ps.set(1080, 2376);
+        int w = Math.min(ps.x, ps.y), hh = Math.max(ps.x, ps.y);
+        new Thread(() -> {
+            List<Shell.StuckTask> stuck = Shell.findStuck(pkgs, w, hh);
+            List<String> fixed = new ArrayList<>(), removed = new ArrayList<>();
+            for (Shell.StuckTask t : stuck) (Shell.repair(t, w, hh) ? fixed : removed).add(t.pkg);
+            h.post(() -> {
+                lastEvent = stuck.isEmpty() ? "眼镜已拔出，没有卡尺寸的窗口"
+                        : "眼镜已拔出：修好 " + fixed + (removed.isEmpty() ? "" : "，移除 " + removed);
+                Log.i(TAG, lastEvent);
+                goPhoneHome();
+            });
+        }, "glassdesk-repair").start();
     }
 
     /** ColorOS 在点「开始投屏」之前把外接屏设成 disabled，启用后会走 onDisplayChanged */
@@ -578,6 +634,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             String pkg = pkgOf(w);
             if (pkg == null) continue;
             if (!isUserApp(pkg) && !pkg.equals(getPackageName())) continue;
+            if (isUserApp(pkg)) glassesPkgs.add(pkg);
             fsInFlight.add(wid);
             Log.d(TAG, "new window " + pkg + " win=" + wid);
             h.postDelayed(() -> ensureFullscreen(wid, pkg, 0, 0), 700);
@@ -1086,6 +1143,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             backBtn = ball;
             directWm = wm;
             startDirectTouchGuards();
+            setTouchDots(true);
         } catch (Exception e) {
             Log.e(TAG, "direct touch overlay failed", e);
         }
@@ -1303,6 +1361,15 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
     };
 
+    /** 增强模式：「点按圆点」只在映射时开（平时关着，用 touches_managed 记住是我们在管） */
+    private void setTouchDots(boolean on) {
+        if (!Shell.granted()) return;
+        new Thread(() -> {
+            Shell.run("settings put system show_touches " + (on ? "1" : "0"));
+            prefs().edit().putBoolean("touches_managed", true).apply();
+        }, "glassdesk-touches").start();
+    }
+
     private void startDirectTouchGuards() {
         lastDirectTouch = System.currentTimeMillis();
         h.removeCallbacks(idleCheck);
@@ -1346,6 +1413,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private WindowManager directWm;
 
     private void leaveDirectTouch() {
+        if (directTouch) setTouchDots(false);
         directTouch = false;
         stopDirectTouchGuards();
         if (directWm != null) {

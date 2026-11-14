@@ -14,7 +14,7 @@ import android.widget.TextView;
 /** 状态页：权限是否齐、眼镜状态、上次窗口记录，加几个手动按钮。 */
 public class MainActivity extends Activity {
     private TextView status;
-    private Button setupBtn, mirrorBtn, modeBtn;
+    private Button setupBtn, mirrorBtn, modeBtn, shellBtn;
 
     // ---------------- 映射到眼镜的 App ----------------
     //  这些 App 在眼镜上画得不对（比如微信按手机的 480 dpi 画，放大三倍），改成留在手机上跑、把手机画面映射过去。
@@ -108,6 +108,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Shell.init(this);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (20 * getResources().getDisplayMetrics().density);
@@ -119,6 +120,7 @@ public class MainActivity extends Activity {
 
         setupBtn = addButton(col, "", this::runWizard);
         mirrorBtn = addButton(col, "", this::pickMirrorApps);
+        shellBtn = addButton(col, "", () -> { Shell.requestPermission(); refresh(); });
         modeBtn = addButton(col, "", () -> {
             GlassService s = GlassService.instance;
             if (s != null) s.setModeOn(!ModeTile.modeOn(this));
@@ -189,6 +191,8 @@ public class MainActivity extends Activity {
                 : "一键设置：还差 " + String.join("、", missing) + "（每页拨一个开关、按返回，自动跳下一项）");
         setupBtn.setEnabled(!missing.isEmpty());
         modeBtn.setText(ModeTile.modeOn(this) ? "眼镜模式：开（点这里关闭，手机马上恢复原样）" : "眼镜模式：关（点这里打开）");
+        shellBtn.setText("增强模式：" + Shell.status());
+        shellBtn.setEnabled(Shell.shizukuAvailable() && !Shell.granted());
         StringBuilder mm = new StringBuilder();
         for (String p : mirrorSet()) { if (mm.length() > 0) mm.append("、"); mm.append(label(p)); }
         mirrorBtn.setText("映射到眼镜的 App：" + (mm.length() == 0 ? "无" : mm) + "（点此修改）");
