@@ -33,6 +33,7 @@ final class FolderSync {
     static final String ID_FOLDER_CONTENT = LAUNCHER + ":id/folder_content";
     static final String ID_WORKSPACE = LAUNCHER + ":id/workspace";
     static final String FOLDER_PREFIX = "文件夹：";
+    static final String ID_HOTSEAT = LAUNCHER + ":id/hotseat";
 
     private final GlassService svc;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -155,6 +156,145 @@ final class FolderSync {
         }
     }
 
+    // ---------------- 整个桌面的布局（眼镜桌面照着摆） ----------------
+    //  ColorOS 把所有页都挂在无障碍树里：屏幕外的页横坐标依次往右排，每页宽 = 屏宽 + 1（2026-11-14 实测，
+    //  第 2 页第 1 列 left=1129 = 48 + 1081）。所以回到桌面读一次就有全部页，不用你一页页翻。
+    //  屏幕外的格子右边被裁到屏幕边（right=1080），宽度只能从屏幕内的格子量；高度不被裁。
+    //  负一屏（left<0）不要。存在 prefs "home"：{cols,rows,pages:[[{t,n,c,r,w,h}]],dock:[名字],updated}
+
+    private long lastLayoutRead = 0;
+    private final java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    /** 调试：手机正停在桌面时立刻读一次布局（只读） */
+    void syncLayoutNow() {
+        AccessibilityNodeInfo root = launcherRoot();
+        if (root == null) { Log.i(TAG, "home layout: 桌面不在前台"); return; }
+        lastLayoutRead = 0;
+        maybeReadLayout(root);
+    }
+
+    private void maybeReadLayout(AccessibilityNodeInfo root) {
+        long now = System.currentTimeMillis();
+        if (now - lastLayoutRead < 5000) return;
+        lastLayoutRead = now;
+        int screenW = svc.getResources().getDisplayMetrics().widthPixels;
+        android.view.Display d0 = svc.getSystemService(android.hardware.display.DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        if (d0 != null) { android.graphics.Point p = new android.graphics.Point(); d0.getRealSize(p); screenW = Math.min(p.x, p.y); }
+        int w = screenW;
+        worker.execute(() -> {                       // 整棵树一千多个节点，别在主线程（触控板也在主线程）上读
+            try {
+                JSONObject layout = readLayout(root, w);
+                if (layout == null) return;
+                String old = svc.prefs().getString("home", "");
+                JSONObject cmp = new JSONObject(layout.toString());
+                cmp.remove("updated");
+                String oldCmp = "";
+                try { JSONObject o = new JSONObject(old); o.remove("updated"); oldCmp = o.toString(); } catch (Exception ignored) { }
+                try (java.io.FileOutputStream o = new java.io.FileOutputStream(new java.io.File(svc.getExternalFilesDir(null), "home.json"))) {
+                    o.write(layout.toString(1).getBytes(java.nio.charset.StandardCharsets.UTF_8));   // 调试用：adb 能拉
+                } catch (Exception ignored) { }
+                if (!cmp.toString().equals(oldCmp)) {
+                    svc.prefs().edit().putString("home", layout.toString()).apply();
+                    Log.i(TAG, "home layout " + layout.optJSONArray("pages").length() + " pages, dock " + layout.optJSONArray("dock"));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "layout read failed " + e);
+            }
+        });
+    }
+
+    private static final class Cell {
+        String type, name;
+        final Rect b = new Rect();
+    }
+
+    private JSONObject readLayout(AccessibilityNodeInfo root, int screenW) throws Exception {
+        List<AccessibilityNodeInfo> wsl = root.findAccessibilityNodeInfosByViewId(ID_WORKSPACE);
+        if (wsl == null || wsl.isEmpty()) return null;
+        List<AccessibilityNodeInfo> all = new ArrayList<>();
+        collect(wsl.get(0), all);
+        List<Cell> cells = new ArrayList<>();
+        for (AccessibilityNodeInfo n : all) {
+            Rect b = new Rect();
+            n.getBoundsInScreen(b);
+            if (b.left < 0 || b.right < 0 || b.top < 0) continue;          // 负一屏（实测 [0,196][-1130,466] 这种）
+            CharSequence cls = n.getClassName(), desc = n.getContentDescription(), text = n.getText();
+            String rid = n.getViewIdResourceName();
+            Cell c = new Cell();
+            if (desc != null && desc.toString().startsWith(FOLDER_PREFIX)) {
+                c.type = "folder";
+                c.name = desc.toString().substring(FOLDER_PREFIX.length());
+            } else if (cls != null && cls.toString().endsWith("AppWidgetHostView") && desc != null) {
+                c.type = "widget";
+                c.name = desc.toString();
+            } else if (cls != null && cls.toString().endsWith("TextView") && n.isClickable() && rid == null
+                    && text != null && text.length() > 0) {
+                c.type = "app";
+                c.name = text.toString().trim();
+            } else {
+                continue;
+            }
+            c.b.set(b);
+            cells.add(c);
+        }
+        if (cells.isEmpty()) return null;
+        // 格子大小、原点：从完整在屏幕内的 App/文件夹量
+        int cellW = Integer.MAX_VALUE, cellH = Integer.MAX_VALUE, ox = Integer.MAX_VALUE, oy = Integer.MAX_VALUE;
+        for (Cell c : cells) {
+            oy = Math.min(oy, c.b.top);
+            if (c.b.right <= c.b.left || c.b.left >= screenW) continue;
+            ox = Math.min(ox, c.b.left);
+            if (!"widget".equals(c.type)) { cellW = Math.min(cellW, c.b.width()); cellH = Math.min(cellH, c.b.height()); }
+        }
+        if (cellW == Integer.MAX_VALUE || cellW < 50 || cellH < 50 || ox == Integer.MAX_VALUE) return null;
+        int stride = screenW + 1;
+        int cols = Math.max(1, Math.round((screenW - 2f * ox) / cellW));
+        int rows = 1;
+        java.util.TreeMap<Integer, JSONArray> pages = new java.util.TreeMap<>();
+        for (Cell c : cells) {
+            int page = c.b.left / stride;
+            int x = c.b.left - page * stride;
+            int col = Math.round((x - ox) / (float) cellW), row = Math.round((c.b.top - oy) / (float) cellH);
+            int spanX = c.b.right > c.b.left ? Math.max(1, Math.round(c.b.width() / (float) cellW)) : ("widget".equals(c.type) ? cols - col : 1);
+            int spanY = Math.max(1, Math.round(c.b.height() / (float) cellH));
+            if (col < 0 || row < 0 || col >= cols) continue;
+            rows = Math.max(rows, row + spanY);
+            JSONObject o = new JSONObject();
+            o.put("t", c.type).put("n", c.name).put("c", col).put("r", row).put("w", Math.min(spanX, cols - col)).put("h", spanY);
+            JSONArray arr = pages.get(page);
+            if (arr == null) { arr = new JSONArray(); pages.put(page, arr); }
+            boolean dup = false;                                            // 文件夹的 TextView 和 FrameLayout 会各读到一次
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject e = arr.getJSONObject(i);
+                if (e.optInt("c") == col && e.optInt("r") == row) { dup = true; break; }
+            }
+            if (!dup) arr.put(o);
+        }
+        JSONArray pageArr = new JSONArray();
+        for (JSONArray a : pages.values()) pageArr.put(a);
+        JSONArray dock = new JSONArray();
+        List<AccessibilityNodeInfo> hs = root.findAccessibilityNodeInfosByViewId(ID_HOTSEAT);
+        if (hs != null && !hs.isEmpty()) {
+            List<AccessibilityNodeInfo> dn = new ArrayList<>();
+            collect(hs.get(0), dn);
+            List<Cell> dc = new ArrayList<>();
+            for (AccessibilityNodeInfo n : dn) {
+                if (!n.isClickable()) continue;
+                CharSequence l = n.getContentDescription() != null ? n.getContentDescription() : n.getText();
+                if (l == null || l.length() == 0) continue;
+                Cell c = new Cell();
+                c.name = l.toString().startsWith(FOLDER_PREFIX) ? l.toString().substring(FOLDER_PREFIX.length()) : l.toString().trim();
+                n.getBoundsInScreen(c.b);
+                dc.add(c);
+            }
+            dc.sort((a, b) -> Integer.compare(a.b.left, b.b.left));
+            for (Cell c : dc) dock.put(c.name);
+        }
+        JSONObject out = new JSONObject();
+        out.put("cols", cols).put("rows", rows).put("pages", pageArr).put("dock", dock).put("updated", System.currentTimeMillis());
+        return out;
+    }
+
     // ---------------- 被动 ----------------
 
     void onLauncherEvent() {
@@ -167,6 +307,7 @@ final class FolderSync {
     private void passiveRead() {
         AccessibilityNodeInfo root = launcherRoot();
         if (root == null) return;
+        maybeReadLayout(root);
         Data d = load(svc.prefs());
         List<String> folder = readOpenFolder(root);
         boolean changed = false;

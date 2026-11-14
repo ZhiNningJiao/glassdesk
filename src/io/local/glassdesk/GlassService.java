@@ -85,6 +85,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_OPEN = "io.local.glassdesk.OPEN";
     /** 调试：从眼镜的窗口记录里拿掉某个 App（测试时开过、你没用过的）。--es pkg com.taobao.taobao */
     static final String ACTION_FORGET = "io.local.glassdesk.FORGET";
+    /** 调试：手机停在桌面时立刻读一次桌面布局（只读，不点） */
+    static final String ACTION_HOMESYNC = "io.local.glassdesk.HOMESYNC";
     /** tools/enhance.sh 跑完后发：马上重新查一次本机 adb 端口 */
     static final String ACTION_ADBCHECK = "io.local.glassdesk.ADBCHECK";
     /** 映射通知里的「结束映射」 */
@@ -141,7 +143,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if ("io.local.glassdesk.DEBUG_DRAG".equals(a)) {
                 if (touchpad != null) touchpad.debugDrag(i.getBooleanExtra("single", false));
             } else if (ACTION_LAUNCHER.equals(a)) {
-                if (touchpad != null) touchpad.goGlassesHome();
+                if (touchpad != null) touchpad.goGlassesHome(); else openLauncherOn(null);
             } else if (ACTION_SIM.equals(a)) {
                 prefs().edit().putBoolean("sim_glasses", i.getBooleanExtra("on", false)).apply();
                 lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
@@ -150,6 +152,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_ADBTRUST.equals(a)) {
                 if (blackoutOn()) setBlackoutByUser(false);
                 new Thread(() -> Log.i(TAG, "adb trust → " + Shell.trustAdb()), "glassdesk-trust").start();
+            } else if (ACTION_HOMESYNC.equals(a)) {
+                if (folders != null) folders.syncLayoutNow();
             } else if (ACTION_FORGET.equals(a)) {
                 String pkg = i.getStringExtra("pkg");
                 if (pkg != null) { forgetApp(pkg); Log.i(TAG, "session 拿掉 " + pkg + " → " + prefs().getString("session", "")); }
@@ -325,6 +329,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_ADBCHECK);
         f.addAction(ACTION_OPEN);
         f.addAction(ACTION_FORGET);
+        f.addAction(ACTION_HOMESYNC);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(

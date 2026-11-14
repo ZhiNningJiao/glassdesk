@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
+import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -59,6 +60,8 @@ public class LauncherActivity extends Activity {
     private ScrollView dash;
 
     private LinearLayout side;
+    private LinearLayout listRoot;          // 分类视图（通知、全部应用、文件夹）
+    private HomeView home;                  // ColorOS 样式的主页
     private GridView grid;
     private TextView footer, modeBtn;
 
@@ -142,7 +145,12 @@ public class LauncherActivity extends Activity {
         mainArea.addView(dash, new android.widget.FrameLayout.LayoutParams(-1, -1));
         root.addView(mainArea, new LinearLayout.LayoutParams(0, -1, 1));
 
-        setContentView(root);
+        listRoot = root;
+        home = new HomeView(this);
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+        frame.addView(home.root, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(frame);
         loadApps();
     }
 
@@ -177,14 +185,54 @@ public class LauncherActivity extends Activity {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (HOME.equals(current)) buildDashboard();
+            if (HOME.equals(current)) { buildDashboard(); home.refreshStatus(statusLine()); }
             h.postDelayed(this, 30000);
         }
     };
 
     /** 这是眼镜的桌面：返回/边缘右滑不能把它关掉，最多回到主页 */
     @Override public void onBackPressed() {
+        if (home.folderOpen()) { home.closeFolder(); return; }
         if (!HOME.equals(current)) { current = HOME; buildCategories(); }
+    }
+
+    // ---------------- 给主页（HomeView）用的 ----------------
+
+    /** 按桌面上的名字找 App：先精确（去空格、不分大小写），再找互相包含的（「力扣 LeetCode」↔「力扣」） */
+    AppEntry findApp(String label) {
+        String k = norm(label);
+        if (k.isEmpty()) return null;
+        AppEntry e = byLabel.get(k);
+        if (e != null) return e;
+        AppEntry best = null;
+        int bestDiff = Integer.MAX_VALUE;
+        if (k.length() >= 2) for (AppEntry x : allApps) {
+            String n = norm(x.label);
+            if (n.length() < 2 || !(n.contains(k) || k.contains(n))) continue;
+            int diff = Math.abs(n.length() - k.length());
+            if (diff < bestDiff) { bestDiff = diff; best = x; }
+        }
+        return best;
+    }
+
+    void launchApp(AppEntry e) { launch(e); }
+
+    void openCategory(String cat) { current = cat; buildCategories(); }
+
+    void toggleCursorMode() {
+        GlassService s = GlassService.instance;
+        if (s != null) s.setGyroMode(!s.gyroMode());
+        updateModeBtn();
+        buildCategories();
+    }
+
+    private String cursorModeText() {
+        GlassService s = GlassService.instance;
+        return s == null ? "光标" : s.gyroMode() ? "🎯 陀螺仪" : "👆 触控板";
+    }
+
+    private String statusLine() {
+        return new SimpleDateFormat("M月d日 EEE", Locale.CHINA).format(new Date()) + "    " + batteryText() + "    " + netText();
     }
 
     // ---------------- 数据 ----------------
@@ -288,9 +336,16 @@ public class LauncherActivity extends Activity {
         footer.setText("文件夹：" + when + " 更新\n在手机上打开文件夹就会同步");
 
         boolean home = HOME.equals(current);
+        org.json.JSONObject layout = null;
+        try { layout = new org.json.JSONObject(getSharedPreferences("glassdesk", MODE_PRIVATE).getString("home", "{}")); } catch (Exception ignored) { }
+        boolean colorOsHome = home && layout != null && layout.optJSONArray("pages") != null && layout.optJSONArray("pages").length() > 0;
+        this.home.root.setVisibility(colorOsHome ? View.VISIBLE : View.GONE);
+        listRoot.setVisibility(colorOsHome ? View.GONE : View.VISIBLE);
+        if (colorOsHome) this.home.build(layout, d.folders, statusLine(), Notifs.unread(), cursorModeText());
+        else this.home.closeFolder();
         dash.setVisibility(home ? View.VISIBLE : View.GONE);
         grid.setVisibility(home ? View.GONE : View.VISIBLE);
-        if (home) buildDashboard();
+        if (home && !colorOsHome) buildDashboard();
         shown.clear();
         boolean notif = NOTIF.equals(current);
         grid.setNumColumns(notif ? 1 : GridView.AUTO_FIT);
@@ -366,7 +421,7 @@ public class LauncherActivity extends Activity {
         return "📶 " + s;
     }
 
-    private List<AppEntry> recentApps() {
+    List<AppEntry> recentApps() {
         List<AppEntry> out = new ArrayList<>();
         try {
             org.json.JSONArray arr = new org.json.JSONArray(getSharedPreferences("glassdesk", MODE_PRIVATE).getString("session", "[]"));
