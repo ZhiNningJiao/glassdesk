@@ -312,6 +312,8 @@ public class LauncherActivity extends Activity {
             gs.openMirrored(e.cn.getPackageName(), null);
             return;
         }
+        int here = getDisplay() == null ? 0 : getDisplay().getDisplayId();
+        if (gs != null && gs.glassesId() == here) { gs.launchOnGlasses(e.cn); return; }   // 增强模式下走 shell，见 launchOnGlasses
         Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(e.cn)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);

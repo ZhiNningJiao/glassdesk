@@ -81,6 +81,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_REPAIR = "io.local.glassdesk.REPAIR";
     /** 调试：第一次连本机 adb（先撤黑屏，不然系统的「允许 USB 调试」框会被黑屏挡住） */
     static final String ACTION_ADBTRUST = "io.local.glassdesk.ADBTRUST";
+    /** 调试：等同在眼镜上点开某个 App（映射类的走映射）。--es pkg com.taobao.taobao */
+    static final String ACTION_OPEN = "io.local.glassdesk.OPEN";
     /** tools/enhance.sh 跑完后发：马上重新查一次本机 adb 端口 */
     static final String ACTION_ADBCHECK = "io.local.glassdesk.ADBCHECK";
     /** 映射通知里的「结束映射」 */
@@ -146,6 +148,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_ADBTRUST.equals(a)) {
                 if (blackoutOn()) setBlackoutByUser(false);
                 new Thread(() -> Log.i(TAG, "adb trust → " + Shell.trustAdb()), "glassdesk-trust").start();
+            } else if (ACTION_OPEN.equals(a)) {
+                String pkg = i.getStringExtra("pkg");
+                if (pkg != null) bringToFront(pkg);
             } else if (ACTION_ADBCHECK.equals(a)) {
                 h.removeCallbacks(adbWatch);
                 h.post(adbWatch);
@@ -216,16 +221,47 @@ public class GlassService extends AccessibilityService implements DisplayManager
         h.postDelayed(() -> { if (isTopApp("com.android.launcher")) openLauncherOn(null); }, 600);
     }
 
-    /** 把某个 App 调到眼镜最前面（多任务卡片用） */
+    /** 把某个 App 调到眼镜最前面（多任务卡片、任务栏用） */
     void bringToFront(String pkg) {
         if (glassesId == -1) return;
         if (isMirrorApp(pkg)) { openMirrored(pkg, null); return; }
         Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
-        if (i == null) return;
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (i != null) launchOnGlasses(i.getComponent());
+    }
+
+    /**
+     * 在眼镜上打开一个 App（眼镜桌面、任务栏、多任务、恢复都走这里）。
+     * 增强模式能用时用 shell 的 am start（2026-11-14 实测）：
+     *  - 不弹 ColorOS 的「关联启动」框（那个框只拦 App 开 App，shell 开不拦；小红书验证过）；
+     *  - 没在跑的 App 新开，系统记着它在眼镜上是全屏，直接就是干净全屏，不用点；
+     *  - 手机上已经在跑的 App 挪过去照旧是「全屏 + 旧尺寸」，还是要点两下最大化。带 --windowingMode 5
+     *    只偶尔（美团那次）变成小窗省一下，大多数时候系统不理；变成小窗时 fitOnDisplay 把出界/占满的拉回来。
+     * 增强模式不能用、或 shell 开失败，就用普通的 startActivity。
+     */
+    void launchOnGlasses(android.content.ComponentName cn) {
+        int g = glassesId;
+        if (g == -1 || cn == null) return;
+        String comp = cn.flattenToShortString();
+        if (!Shell.ready() || !Shell.safe(comp)) { launchDirect(cn, g); return; }
+        Rect full = fullRect();
+        new Thread(() -> {
+            String out = Shell.run("am start --display " + g + " --windowingMode 5 -f 0x10200000"
+                    + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp);
+            boolean ok = out != null && !out.matches("(?s).*(Error|Exception).*");
+            Log.i(TAG, "眼镜上打开 " + comp + (ok ? "（shell）" : "：shell 失败，改用 startActivity " + out));
+            if (ok) Shell.fitOnDisplay(cn.getPackageName(), g, full.width(), full.height());
+            else h.post(() -> launchDirect(cn, g));
+        }, "glassdesk-launch").start();
+    }
+
+    private void launchDirect(android.content.ComponentName cn, int g) {
+        if (g != glassesId) return;
+        Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(cn)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         ActivityOptions o = ActivityOptions.makeBasic();
-        o.setLaunchDisplayId(glassesId);
-        try { startActivity(i, o.toBundle()); } catch (Exception ex) { Log.w(TAG, "front failed " + ex); }
+        o.setLaunchDisplayId(g);
+        // 不用 setLaunchBounds：ColorOS 拔眼镜把窗口挪回手机时不清这个尺寸。靠无障碍点「最大化」铺满。
+        try { startActivity(i, o.toBundle()); } catch (Exception e) { Log.w(TAG, "launch failed " + cn + " " + e); }
     }
 
     /** 眼镜上开过的 App（最近的在前），多任务用 */
@@ -246,10 +282,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
     @Override protected void onServiceConnected() {
         instance = this;
         Shell.init(this);
-        // 增强模式能用就接管「点按圆点」：平时关，映射时开
-        h.postDelayed(() -> {
-            if (Shell.ready() && !prefs().getBoolean("touches_managed", false)) setTouchDots(false);
-        }, 1500);
+        // 增强模式能用就接管「点按圆点」：平时关，映射时开。每次连上都归位成关
+        // （上一个实例在映射中被杀掉/崩溃时，圆点会一直开着）
+        Shell.refreshAdb(() -> h.post(() -> { if (Shell.ready() && !directTouch) setTouchDots(false); }));
         h.removeCallbacks(adbWatch);
         h.postDelayed(adbWatch, 5_000);
         ModeTile.refresh(this);
@@ -283,6 +318,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_REPAIR);
         f.addAction(ACTION_ADBTRUST);
         f.addAction(ACTION_ADBCHECK);
+        f.addAction(ACTION_OPEN);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
@@ -1086,16 +1122,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (displayId != glassesId) return;
         Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
         if (i == null) return;
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        ActivityOptions o = ActivityOptions.makeBasic();
-        o.setLaunchDisplayId(displayId);
-        // 不用 setLaunchBounds：ColorOS 拔眼镜把窗口挪回手机时不清这个尺寸，App 会卡在 1920x1080 横屏（微信踩过）。靠无障碍点「最大化」铺满。
-        try {
-            startActivity(i, o.toBundle());
-            Log.i(TAG, "restore " + pkg);
-        } catch (Exception e) {
-            Log.e(TAG, "restore failed " + pkg, e);
-        }
+        Log.i(TAG, "restore " + pkg);
+        launchOnGlasses(i.getComponent());
     }
 
     // ---------------- 映射：微信这类 App 留在手机上跑，把手机画面映射到眼镜 ----------------

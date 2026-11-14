@@ -33,12 +33,15 @@ final class Shell {
             "am stack remove ",
             "am task resize ",
             "am task set-windowing-mode ",
-            "am start --display 0 --windowingMode ",
+            "am start --display ",
             "settings get system show_touches",
             "settings put system show_touches ",
             "wm density ",
     };
     private static final Pattern SAFE = Pattern.compile("[A-Za-z0-9 ._/:=-]+");
+
+    /** 能不能原样拼进命令（组件名带 $ 之类的不行） */
+    static boolean safe(String arg) { return arg != null && SAFE.matcher(arg).matches(); }
 
     static boolean allowed(String cmd) {
         if (cmd == null || !SAFE.matcher(cmd).matches()) return false;
@@ -163,6 +166,38 @@ final class Shell {
             }
         }
         return list;
+    }
+
+    /**
+     * 刚挪到眼镜上的小窗，尺寸不合适时拉回眼镜里面：
+     *  - 超出屏幕（有些 App 记着手机上的小窗位置，比如 [276,684][804,1764]，眼镜只有 1080 高，标题栏可能看不见）；
+     *  - 几乎占满整屏（占满的小窗和全屏在无障碍里分不出来，GlassDesk 会以为已经全屏，拔出就卡）。
+     * 改成 [36,36][w-130,h-57]，标题栏一定看得见，GlassDesk 再点最大化。全屏的任务 am task resize 不生效，无害。
+     */
+    static void fitOnDisplay(String pkg, int displayId, int w, int h) {
+        String out = run("am stack list");
+        if (out == null) return;
+        int rootDisplay = -1;
+        Rect b = new Rect();
+        for (String line : out.split("\n")) {
+            Matcher m = ROOT.matcher(line);
+            if (m.find()) {
+                rootDisplay = Integer.parseInt(m.group(6));
+                b.set(Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3)),
+                        Integer.parseInt(m.group(4)), Integer.parseInt(m.group(5)));
+                continue;
+            }
+            Matcher tm = TASK.matcher(line);
+            if (!tm.find()) continue;                     // RootTask 和 taskId 之间还有一行 configuration=…
+            if (rootDisplay != displayId || !pkg.equals(tm.group(2))) { rootDisplay = -1; continue; }
+            boolean outside = b.left < 0 || b.top < 0 || b.right > w || b.bottom > h;
+            boolean nearlyFull = b.width() >= w - 8 && b.height() >= h - 8;
+            if (outside || nearlyFull) {
+                run("am task resize " + tm.group(1) + " 36 36 " + (w - 130) + " " + (h - 57));
+                Log.i(TAG, "fit " + pkg + " " + b.toShortString() + " → 小窗拉回眼镜里");
+            }
+            return;
+        }
     }
 
     /**
