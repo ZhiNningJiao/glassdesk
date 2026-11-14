@@ -107,7 +107,7 @@ final class Shell {
 
     static String status() {
         if (ready()) return "✅ 已开启（本机 adb）";
-        if (needsMac()) return "⚠️ 暂停：手机重启过，本机 adb 端口关了。连 Mac 跑 tools/enhance.sh 就恢复";
+        if (needsMac()) return "⚠️ 暂停：本机 adb 端口关了（多半是手机重启过）。连 Mac 跑 tools/enhance.sh 就恢复";
         if (adbPort) return "端口开着，点这里连接（手机会问「允许 USB 调试」，勾「始终允许」再点允许）";
         return "未开启：手机连 Mac 跑 tools/enhance.sh，再点这里";
     }

@@ -520,9 +520,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
         android.app.Notification n = new android.app.Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .setContentTitle("GlassDesk 增强模式暂停了")
-                .setContentText("手机重启过，拔眼镜时不能自动修窗口。手机连 Mac 跑一次 tools/enhance.sh 就恢复")
+                .setContentText("本机 adb 端口关了（多半是手机重启过）。手机连 Mac 跑一次 tools/enhance.sh 就恢复")
                 .setStyle(new android.app.Notification.BigTextStyle().bigText(
-                        "手机重启过，本机 adb 端口关了：拔眼镜时不能自动修窗口，「点按圆点」也不会跟着映射开关。"
+                        "本机 adb 端口关了（多半是手机重启过；端口监听在所有地址上，没有 Wi-Fi 不影响）：拔眼镜时不能自动修窗口，"
+                                + "「点按圆点」不会跟着映射开关，眼镜上开 App 可能弹「关联启动」。"
                                 + "手机用数据线连 Mac，在 glassdesk 目录跑 tools/enhance.sh 一次就恢复（不用再点允许）。"
                                 + "不恢复也能用，只是拔眼镜后卡尺寸的窗口要你自己在多任务里划掉。"))
                 .setAutoCancel(true)
