@@ -1,35 +1,31 @@
 package io.local.glassdesk;
 
-import android.content.pm.PackageManager;
+import android.content.Context;
 import android.graphics.Rect;
 import android.util.Log;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import rikka.shizuku.Shizuku;
-
 /**
  * 增强模式：以 shell（和 adb 一样的）身份跑少数几条命令，做普通 App / 无障碍做不到的事。
- * 现在的来源是 Shizuku。没有它 GlassDesk 照常工作，只是少了这些增强（见 PRODUCT.md「增强模式」）。
+ * 来源只有一个：GlassDesk 自己当 adb 客户端，连手机本机的 127.0.0.1:5555（见 AdbClient）。
+ * 没有它 GlassDesk 照常工作，只是少了这些增强（见 PRODUCT.md「增强模式」）。
  *
- * 只放行白名单里的命令，而且不经过 sh 解释（按空格拆成参数直接执行），
- * 所以 GlassDesk 就算出了问题，也只能查/改窗口和这几项显示设置，不是一个能随便跑命令的后门。
+ * 为什么不用 Shizuku / 常驻助手（2026-11-14 在一加 13 / ColorOS 16.0.9 上试过）：
+ *  - Shizuku 授权框一闪就退（「设备制造商限制了 adb 权限」）；
+ *  - 两者都是 adb 启动的常驻进程，USB 口一切换（插拔眼镜）adb 服务重启，它们就被清掉——
+ *    偏偏拔眼镜那一刻最需要修窗口。本机 adb 端口在 adb 服务重启后会自己开回来，所以每次现连最稳。
  *
- * 清单里必须声明 moe.shizuku.manager.permission.API_V23：Shizuku 服务靠它认出客户端、把 binder 送过来。
- * 2026-11-13 在 ColorOS 16.0.9 上 Shizuku 自己弹的授权框一闪就退（「设备制造商限制了 adb 权限」，
- * 开发者选项里也没有「禁止权限监控」）；备选入口是在 Shizuku App 的「已授权应用」列表里直接打开 GlassDesk。
+ * 只放行白名单里的命令，而且只允许字母、数字和 ._/:=- 这几个符号：
+ * adb 的 shell: 服务会经过 sh，所以引号、分号、换行、$ 这类能拼出别的命令的字符一律拒绝。
+ * GlassDesk 就算出了问题，也只能查/改窗口和这几项显示设置，不是一个能随便跑命令的后门。
  */
 final class Shell {
     static final String TAG = "GlassDesk.Shell";
-    static final int REQ = 7301;
 
     /** 允许的命令前缀（完整匹配到参数之前）。新增命令先想清楚再加。 */
     private static final String[] ALLOWED = {
@@ -42,54 +38,61 @@ final class Shell {
             "settings put system show_touches ",
             "wm density ",
     };
+    private static final Pattern SAFE = Pattern.compile("[A-Za-z0-9 ._/:=-]+");
 
     static boolean allowed(String cmd) {
-        if (cmd == null || cmd.matches(".*[;&|`$<>\\\\'\"].*")) return false;
+        if (cmd == null || !SAFE.matcher(cmd).matches()) return false;
         for (String a : ALLOWED) if (cmd.equals(a.trim()) || cmd.startsWith(a)) return true;
         return false;
     }
 
-    // ---------------- 两个来源：Shizuku，或自建助手（ShellHelper，adb 启动，信箱传话） ----------------
-
-    private static volatile java.io.File mailbox;
-    private static volatile android.content.Context app;
+    private static volatile Context app;
     /** 本机 adb（127.0.0.1:5555）端口开着吗：后台线程定期查（主线程不许碰网络） */
     private static volatile boolean adbPort;
+    private static volatile boolean portChecked;
 
-    /** GlassService / MainActivity 启动时调一次：信箱 = 自己的外部私有目录（别的 App 进不去） */
-    static void init(android.content.Context c) {
+    /** GlassService / MainActivity 启动时调一次 */
+    static void init(Context c) {
         if (app == null) app = c.getApplicationContext();
-        if (mailbox == null) mailbox = c.getExternalFilesDir("shell");
-        refreshAdb();
+        refreshAdb(null);
     }
 
-    /** 后台查一次本机 adb 端口 */
-    static void refreshAdb() {
-        new Thread(() -> adbPort = AdbClient.portOpen(), "glassdesk-adbcheck").start();
+    /** 后台查一次本机 adb 端口；done 在查完后（后台线程上）调用 */
+    static void refreshAdb(Runnable done) {
+        new Thread(() -> {
+            adbPort = AdbClient.portOpen();
+            portChecked = true;
+            if (done != null) done.run();
+        }, "glassdesk-adbcheck").start();
     }
 
-    static boolean adbTrusted() {
-        android.content.Context c = app;
-        return c != null && c.getSharedPreferences("glassdesk", android.content.Context.MODE_PRIVATE).getBoolean("adb_trusted", false);
+    static boolean trusted() {
+        Context c = app;
+        return c != null && c.getSharedPreferences("glassdesk", Context.MODE_PRIVATE).getBoolean("adb_trusted", false);
     }
 
-    static boolean adbReady() { return adbPort && adbTrusted(); }
+    /** 增强模式此刻能用（信任过 + 端口开着） */
+    static boolean ready() { return adbPort && trusted(); }
+
+    /** 信任过，但端口关了：手机重启过（tcpip 模式重启就没），要连一次 Mac */
+    static boolean needsMac() { return portChecked && trusted() && !adbPort; }
 
     /** 第一次连本机 adb：手机弹「允许 USB 调试吗？」，勾「始终允许」。成功返回 true。不要在主线程调用。 */
     static boolean trustAdb() {
-        android.content.Context c = app;
+        Context c = app;
         if (c == null) return false;
         String out = AdbClient.run(c, "echo glassdesk-ok", 60_000);
         boolean ok = out != null && out.contains("glassdesk-ok");
-        c.getSharedPreferences("glassdesk", android.content.Context.MODE_PRIVATE).edit().putBoolean("adb_trusted", ok).apply();
+        c.getSharedPreferences("glassdesk", Context.MODE_PRIVATE).edit().putBoolean("adb_trusted", ok).apply();
         adbPort = ok || AdbClient.portOpen();
+        portChecked = true;
         Log.i(TAG, "本机 adb " + (ok ? "已信任" : "没连上/没被允许"));
         return ok;
     }
 
     /** 拔眼镜时 adb 服务会重启：等端口重新开起来（最多 ms 毫秒）。不要在主线程调用。 */
     static boolean waitAdb(long ms) {
-        if (!adbTrusted()) return false;
+        if (!trusted()) return false;
         long end = System.currentTimeMillis() + ms;
         while (System.currentTimeMillis() < end) {
             if (AdbClient.portOpen()) { adbPort = true; return true; }
@@ -99,97 +102,21 @@ final class Shell {
         return false;
     }
 
-    static boolean shizukuAvailable() {
-        try { return Shizuku.pingBinder(); } catch (Throwable t) { return false; }
-    }
-
-    static boolean shizukuGranted() {
-        try {
-            return shizukuAvailable() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** 助手每 3 秒写一次 helper.alive；10 秒内写过就算在 */
-    static boolean helperAlive() {
-        java.io.File d = mailbox;
-        if (d == null) return false;
-        java.io.File f = new java.io.File(d, "helper.alive");
-        return f.exists() && System.currentTimeMillis() - f.lastModified() < 10_000;
-    }
-
-    static boolean available() { return shizukuAvailable() || adbPort || helperAlive(); }
-
-    static boolean granted() { return shizukuGranted() || adbReady() || helperAlive(); }
-
-    /** 弹 Shizuku 的授权框（你点「允许」一次，之后 Shizuku 记住） */
-    static void requestPermission() {
-        try {
-            if (shizukuAvailable() && !shizukuGranted()) Shizuku.requestPermission(REQ);
-        } catch (Throwable t) {
-            Log.w(TAG, "request failed " + t);
-        }
-    }
-
     static String status() {
-        if (shizukuGranted()) return "✅ 已开启（Shizuku）";
-        if (adbReady()) return "✅ 已开启（本机 adb）";
-        if (adbPort && !adbTrusted()) return "本机 adb 端口开着，点这里连接（手机会问「允许 USB 调试」）";
-        if (helperAlive()) return "✅ 已开启（adb 助手）";
-        if (shizukuAvailable()) return "Shizuku 在运行但这台手机不让它授权；用 adb 助手（tools/shell-helper.sh start）";
-        return "未开启（手机重启后要用 adb 启动助手：tools/shell-helper.sh start）";
+        if (ready()) return "✅ 已开启（本机 adb）";
+        if (needsMac()) return "⚠️ 暂停：手机重启过，本机 adb 端口关了。连 Mac 跑 tools/enhance.sh 就恢复";
+        if (adbPort) return "端口开着，点这里连接（手机会问「允许 USB 调试」，勾「始终允许」再点允许）";
+        return "未开启：手机连 Mac 跑 tools/enhance.sh，再点这里";
     }
 
-    /** 跑一条白名单里的命令，返回 stdout+stderr；不在白名单或失败返回 null。不要在主线程调用。 */
+    /** 跑一条白名单里的命令，返回输出；不在白名单或失败返回 null。不要在主线程调用。 */
     static String run(String cmd) {
         if (!allowed(cmd)) { Log.w(TAG, "blocked: " + cmd); return null; }
-        if (!shizukuGranted()) {
-            if (adbTrusted() && app != null) {
-                String out = AdbClient.run(app, cmd, 0);
-                if (out != null) { adbPort = true; return out; }
-            }
-            return helperAlive() ? runViaHelper(cmd) : null;
-        }
-        try {
-            // Shizuku 13 把 newProcess 收成了 private（官方推荐 UserService）；这里只跑几条短命令，反射最省事
-            Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
-            m.setAccessible(true);
-            Process p = (Process) m.invoke(null, cmd.trim().split("\\s+"), null, null);
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line).append('\n');
-            }
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line).append('\n');
-            }
-            p.waitFor();
-            return sb.toString();
-        } catch (Throwable t) {
-            Log.w(TAG, "run failed: " + cmd + " " + t);
-            return null;
-        }
-    }
-
-    /** 信箱：写 <id>.req，等助手写回 <id>.res（最多 8 秒） */
-    private static String runViaHelper(String cmd) {
-        java.io.File d = mailbox;
-        String id = Long.toHexString(System.nanoTime());
-        java.io.File tmp = new java.io.File(d, id + ".tmp"), req = new java.io.File(d, id + ".req"), res = new java.io.File(d, id + ".res");
-        try {
-            try (java.io.FileOutputStream o = new java.io.FileOutputStream(tmp)) { o.write(cmd.getBytes(StandardCharsets.UTF_8)); }
-            if (!tmp.renameTo(req)) return null;
-            for (int i = 0; i < 160 && !res.exists(); i++) Thread.sleep(50);
-            if (!res.exists()) { Log.w(TAG, "helper timeout: " + cmd); req.delete(); return null; }
-            String out = new String(java.nio.file.Files.readAllBytes(res.toPath()), StandardCharsets.UTF_8);
-            res.delete();
-            return out;
-        } catch (Exception e) {
-            Log.w(TAG, "helper failed: " + cmd + " " + e);
-            return null;
-        }
+        Context c = app;
+        if (c == null || !trusted()) return null;
+        String out = AdbClient.run(c, cmd, 0);
+        adbPort = out != null || AdbClient.portOpen();
+        return out;
     }
 
     // ---------------- 拔眼镜后修卡尺寸的窗口 ----------------
@@ -239,14 +166,17 @@ final class Shell {
     }
 
     /**
-     * 不关掉 App 地修好一个卡尺寸的任务（今天在 ColorOS 16.0.9 上用 adb 验证过的组合）：
-     * 改成手机上的小窗 → 小窗拉满手机屏 → 改回全屏。修不好才从多任务里移除（相当于你划掉它）。
+     * 不关掉 App 地修好一个卡尺寸的任务（ColorOS 16.0.9 上用 adb 验证过的组合）：
+     * 改成手机上的小窗 → 小窗拉满手机竖屏 → 改回全屏。修不好才从多任务里移除（相当于你划掉它）。
+     * 已知限制：修好的任务会记着「手机竖屏整屏」这个尺寸（系统只有标题栏的最大化键能清掉它，shell 清不掉：
+     * am task resize 不收空尺寸，am display move-stack 不许挪到当前屏）。竖屏用没问题；这个 App 以后要横屏全屏时
+     * 可能不对，在多任务里划掉重开就好。
      * @return true = 修好且 App 还在；false = 只能移除
      */
     static boolean repair(StuckTask t, int w, int h) {
         String r = run("am task set-windowing-mode " + t.taskId + " 5");
         boolean viaStart = r == null || r.toLowerCase().matches("(?s).*(unknown|error|exception|usage).*");
-        if (viaStart) run("am start --display 0 --windowingMode 5 -n " + t.component);
+        if (viaStart) run("am start --display 0 --windowingMode 5 -n " + t.component);   // 类名带 $ 会被拒，走到最后的移除
         sleep(400);
         run("am task resize " + t.taskId + " 0 0 " + w + " " + h);
         sleep(400);

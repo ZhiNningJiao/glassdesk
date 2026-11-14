@@ -121,8 +121,7 @@ public class MainActivity extends Activity {
         setupBtn = addButton(col, "", this::runWizard);
         mirrorBtn = addButton(col, "", this::pickMirrorApps);
         shellBtn = addButton(col, "", () -> {
-            if (Shell.granted()) { Shell.refreshAdb(); refresh(); return; }
-            if (Shell.shizukuAvailable() && !Shell.shizukuGranted()) Shell.requestPermission();
+            if (Shell.trusted()) { Shell.refreshAdb(() -> runOnUiThread(this::refresh)); return; }
             shellBtn.setText("增强模式：正在连接本机 adb……手机弹「允许 USB 调试吗？」就勾「始终允许」再点允许");
             new Thread(() -> { Shell.trustAdb(); runOnUiThread(this::refresh); }, "glassdesk-trust").start();
         });
@@ -183,6 +182,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         refresh();
+        Shell.refreshAdb(() -> runOnUiThread(this::refresh));
         // 通知权限是弹框，结果走 onRequestPermissionsResult；设置页回来走这里
         if (wizardStep == STEP_OVERLAY || wizardStep == STEP_A11Y) wizardReturned();
     }

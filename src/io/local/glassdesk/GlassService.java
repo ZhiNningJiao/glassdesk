@@ -81,6 +81,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_REPAIR = "io.local.glassdesk.REPAIR";
     /** 调试：第一次连本机 adb（先撤黑屏，不然系统的「允许 USB 调试」框会被黑屏挡住） */
     static final String ACTION_ADBTRUST = "io.local.glassdesk.ADBTRUST";
+    /** tools/enhance.sh 跑完后发：马上重新查一次本机 adb 端口 */
+    static final String ACTION_ADBCHECK = "io.local.glassdesk.ADBCHECK";
+    /** 映射通知里的「结束映射」 */
+    static final String ACTION_MIRROR_STOP = "io.local.glassdesk.MIRROR_STOP";
     static final String CHANNEL = "glasses";
     static final int NOTIF_MODE = 1, NOTIF_STUCK = 2;
 
@@ -113,7 +117,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private final BroadcastReceiver rx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a = i.getAction();
-            if (Intent.ACTION_USER_PRESENT.equals(a)) {
+            if (Intent.ACTION_SCREEN_ON.equals(a)) {
+                expireParkedMirror();
+            } else if (ACTION_MIRROR_STOP.equals(a)) {
+                Log.i(TAG, "映射通知里点了结束映射");
+                stopMirrorAll();
+            } else if (Intent.ACTION_USER_PRESENT.equals(a)) {
+                expireParkedMirror();
                 if (pendingUnlock && glassesId != -1) {
                     pendingUnlock = false;
                     h.postDelayed(() -> enterGlassesMode(glassesId), 700);
@@ -136,6 +146,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_ADBTRUST.equals(a)) {
                 if (blackoutOn()) setBlackoutByUser(false);
                 new Thread(() -> Log.i(TAG, "adb trust → " + Shell.trustAdb()), "glassdesk-trust").start();
+            } else if (ACTION_ADBCHECK.equals(a)) {
+                h.removeCallbacks(adbWatch);
+                h.post(adbWatch);
             } else if (ACTION_REPAIR.equals(a)) {
                 repairAfterUnplug(null);
             } else if (ACTION_SHELLTEST.equals(a)) {
@@ -233,13 +246,12 @@ public class GlassService extends AccessibilityService implements DisplayManager
     @Override protected void onServiceConnected() {
         instance = this;
         Shell.init(this);
-        // 增强模式可用（Shizuku 或 adb 助手）就接管「点按圆点」：平时关，映射时开
+        // 增强模式能用就接管「点按圆点」：平时关，映射时开
         h.postDelayed(() -> {
-            if (Shell.granted() && !prefs().getBoolean("touches_managed", false)) setTouchDots(false);
+            if (Shell.ready() && !prefs().getBoolean("touches_managed", false)) setTouchDots(false);
         }, 1500);
-        h.post(new Runnable() {                            // 每 30 秒查一次本机 adb 端口（主线程不能碰网络）
-            @Override public void run() { Shell.refreshAdb(); h.postDelayed(this, 30_000); }
-        });
+        h.removeCallbacks(adbWatch);
+        h.postDelayed(adbWatch, 5_000);
         ModeTile.refresh(this);
         dm = getSystemService(DisplayManager.class);
         if (folders == null) folders = new FolderSync(this);
@@ -252,6 +264,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         IntentFilter internal = new IntentFilter(Intent.ACTION_USER_PRESENT);
         internal.addAction(ACTION_EXIT);
         internal.addAction(ACTION_RECENTS);
+        internal.addAction(ACTION_MIRROR_STOP);
+        internal.addAction(Intent.ACTION_SCREEN_ON);
         registerReceiver(rx, internal, Context.RECEIVER_NOT_EXPORTED);
         // 调试指令（会导出屏幕文字、注入点击）：只收持有 DUMP 权限的发送方 = adb shell / 系统，普通 App 发不进来
         IntentFilter f = new IntentFilter();
@@ -268,18 +282,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_SHELLTEST);
         f.addAction(ACTION_REPAIR);
         f.addAction(ACTION_ADBTRUST);
+        f.addAction(ACTION_ADBCHECK);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
-        try {
-            rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(() -> {
-                Log.i(TAG, "Shizuku 在线，增强模式 " + Shell.status());
-                if (Shell.granted() && !prefs().getBoolean("touches_managed", false)) setTouchDots(false);
-            });
-            rikka.shizuku.Shizuku.addRequestPermissionResultListener((code, result) ->
-                    Log.i(TAG, "Shizuku 授权结果 " + (result == android.content.pm.PackageManager.PERMISSION_GRANTED ? "允许" : "拒绝")));
-        } catch (Throwable t) {
-            Log.w(TAG, "Shizuku listener " + t);
-        }
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
                 new android.app.NotificationChannel(CHANNEL, "眼镜模式", android.app.NotificationManager.IMPORTANCE_LOW));
         h.postDelayed(this::scan, 800);
@@ -293,6 +298,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         try { dm.unregisterDisplayListener(this); } catch (Exception ignored) { }
         try { unregisterReceiver(rx); } catch (Exception ignored) { }
         try { unregisterReceiver(rxDebug); } catch (Exception ignored) { }
+        h.removeCallbacks(adbWatch);
         hideBlackout();
         return super.onUnbind(intent);
     }
@@ -367,11 +373,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (!simGlasses() && !key.equals(prefs().getString("black_off", ""))) showBlackout();
         showModeNotification();
         if (already) {
+            unparkMirror();
             lastEvent = "服务重连，沿用这次插入的状态";
             Log.i(TAG, lastEvent + " " + key);
             return;
         }
         prefs().edit().putString("entered", key).apply();
+        unparkMirror();
         atRisk.clear();
         openLauncherOn(null);                       // 先把 GlassDesk 桌面垫在最底下
         h.postDelayed(() -> restore(id), 900);
@@ -431,6 +439,45 @@ public class GlassService extends AccessibilityService implements DisplayManager
         catch (Exception e) { Log.w(TAG, "mode notification failed " + e); }
     }
 
+    // ---------------- 增强模式的端口：每 30 秒查一次（主线程不能碰网络） ----------------
+    //  手机重启后 adb 的 tcpip 模式就没了（5555 端口关掉），要连一次 Mac 跑 tools/enhance.sh。
+    //  插拔眼镜时 adb 服务也会重启几秒，所以要连续两次（隔 30 秒）都关着才算，免得误报。
+
+    static final int NOTIF_ENHANCE = 4;
+    private int adbClosedChecks = 0;
+
+    private final Runnable adbWatch = new Runnable() {
+        @Override public void run() {
+            Shell.refreshAdb(() -> h.post(() -> {
+                adbClosedChecks = Shell.needsMac() ? adbClosedChecks + 1 : 0;
+                android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+                if (Shell.ready()) nm.cancel(NOTIF_ENHANCE);
+                int boot = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, 0);
+                if (adbClosedChecks >= 2 && prefs().getInt("enhance_warned_boot", -1) != boot) {
+                    prefs().edit().putInt("enhance_warned_boot", boot).apply();
+                    showEnhanceNotification();
+                }
+            }));
+            h.postDelayed(this, 30_000);
+        }
+    };
+
+    private void showEnhanceNotification() {
+        android.app.Notification n = new android.app.Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle("GlassDesk 增强模式暂停了")
+                .setContentText("手机重启过，拔眼镜时不能自动修窗口。手机连 Mac 跑一次 tools/enhance.sh 就恢复")
+                .setStyle(new android.app.Notification.BigTextStyle().bigText(
+                        "手机重启过，本机 adb 端口关了：拔眼镜时不能自动修窗口，「点按圆点」也不会跟着映射开关。"
+                                + "手机用数据线连 Mac，在 glassdesk 目录跑 tools/enhance.sh 一次就恢复（不用再点允许）。"
+                                + "不恢复也能用，只是拔眼镜后卡尺寸的窗口要你自己在多任务里划掉。"))
+                .setAutoCancel(true)
+                .build();
+        try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_ENHANCE, n); }
+        catch (Exception e) { Log.w(TAG, "enhance notification failed " + e); }
+        Log.i(TAG, "增强模式端口关了，发了提醒");
+    }
+
     /** 拔出时还有没弄成全屏的 App：它们回到手机会卡尺寸，提醒去多任务划掉 */
     private void showStuckNotification(Set<String> pkgs) {
         StringBuilder names = new StringBuilder();
@@ -477,7 +524,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         restoring = false;
         fsInFlight.clear();
         fsDone.clear();
-        stopMirrorAll();
+        parkMirror();
         hideBlackout();
         if (notifs != null) notifs.removeBanner();
         LauncherActivity la = LauncherActivity.instance;
@@ -489,7 +536,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Set<String> risky = new java.util.LinkedHashSet<>(atRisk);
         atRisk.clear();
         glassesPkgs.clear();
-        if ((Shell.granted() || Shell.adbTrusted()) && !used.isEmpty()) {
+        if (Shell.trusted() && !used.isEmpty()) {
             lastEvent = "眼镜已拔出，增强模式检查窗口";
             h.postDelayed(() -> repairAfterUnplug(used), 900);
         } else {
@@ -778,6 +825,12 @@ public class GlassService extends AccessibilityService implements DisplayManager
             fsInFlight.remove(windowId);
             atRisk.remove(pkg);
             finishPkg(pkg);
+            // 映射类 App（微信、抖音）被别的路径开到了眼镜上：现在是干净全屏，挪回手机不会卡尺寸 → 挪回去并映射
+            if (isMirrorApp(pkg) && !restoring && !directTouch) {
+                lastEvent = pkg + " 开到了眼镜上，挪回手机并映射";
+                Log.i(TAG, lastEvent);
+                h.postDelayed(() -> openMirrored(pkg, null), 200);
+            }
             return;
         }
         if (c == null || !isTopApp(pkg)) {
@@ -838,6 +891,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     private boolean isTopApp(String pkg) { return pkg.equals(topAppPkg()); }
+
+    /** 任务栏用：眼镜上最上层的 App */
+    String topGlassesPkg() { return topAppPkg(); }
 
     private boolean tapGlasses(float x, float y) {
         android.graphics.Path p = new android.graphics.Path();
@@ -1377,7 +1433,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     /** 增强模式：「点按圆点」只在映射时开（平时关着，用 touches_managed 记住是我们在管） */
     private void setTouchDots(boolean on) {
-        if (!Shell.granted()) return;
+        if (!Shell.trusted()) return;
         new Thread(() -> {
             Shell.run("settings put system show_touches " + (on ? "1" : "0"));
             prefs().edit().putBoolean("touches_managed", true).apply();
@@ -1454,8 +1510,70 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
     }
 
+    // ---------------- 映射授权的保留：一天基本只点一次 ----------------
+    //  系统的录屏授权一次只能用一个会话，会话一停就要重新点。所以插着眼镜期间一直留着；
+    //  拔掉眼镜后再留 30 分钟（期间再插回来不用点），之后自动结束。总开关关掉、或通知里点「结束映射」立刻结束。
+    //  留着的时候状态栏会有录屏/投屏的小图标。手机深睡时 Handler 的计时会停，所以亮屏/解锁时再按真实时间查一次。
+
+    static final long MIRROR_GRACE_MS = 30 * 60_000L;
+    private long mirrorParkedAt = 0;
+    private final Runnable mirrorExpiry = this::expireParkedMirror;
+
+    /** 拔眼镜：退出映射界面，录屏会话留着待命 */
+    private void parkMirror() {
+        pendingPhoneLaunch = null;
+        leaveDirectTouch();
+        MirrorActivity ma = MirrorActivity.instance;
+        if (ma != null) ma.finishAndRemoveTask();
+        MirrorService m = MirrorService.instance;
+        if (m == null) return;
+        mirrorParkedAt = android.os.SystemClock.elapsedRealtime();
+        m.setParked(true);
+        h.removeCallbacks(mirrorExpiry);
+        h.postDelayed(mirrorExpiry, MIRROR_GRACE_MS + 1000);
+        Log.i(TAG, "映射待命，30 分钟内再插眼镜不用重新授权");
+    }
+
+    private void unparkMirror() {
+        h.removeCallbacks(mirrorExpiry);
+        mirrorParkedAt = 0;
+        MirrorService m = MirrorService.instance;
+        if (m != null) m.setParked(false);
+    }
+
+    private void expireParkedMirror() {
+        if (mirrorParkedAt == 0 || glassesId != -1) return;
+        if (android.os.SystemClock.elapsedRealtime() - mirrorParkedAt < MIRROR_GRACE_MS) return;
+        mirrorParkedAt = 0;
+        MirrorService m = MirrorService.instance;
+        if (m != null) { Log.i(TAG, "拔眼镜超过 30 分钟，结束映射会话"); m.stopMirror(); }
+    }
+
+    /** 眼镜上的映射窗口露出来了：手机自动变直接触摸（授权没了会弹系统框） */
+    void onMirrorWindowShown() {
+        if (glassesId == -1 || exited() || directTouch) return;
+        Log.i(TAG, "映射窗口回到眼镜最前面，手机切到直接触摸");
+        openMirrored(null, null);
+    }
+
+    /** 映射窗口被眼镜上别的 App 盖住了：手机自动回到黑屏触控板（眼镜息屏/摘下引起的不算） */
+    void onMirrorWindowHidden() {
+        h.postDelayed(() -> {
+            if (!directTouch || glassesId == -1) return;
+            MirrorActivity ma = MirrorActivity.instance;
+            if (ma != null && ma.visible) return;
+            Display d = dm.getDisplay(glassesId);
+            if (d == null || d.getState() != Display.STATE_ON) return;
+            lastEvent = "映射窗口被盖住（眼镜最上层：" + topAppPkg() + "），手机回到触控板";
+            Log.i(TAG, lastEvent);
+            backToGlasses();
+        }, 500);
+    }
+
     /** 拔眼镜 / 退出眼镜模式：映射整个停掉 */
     private void stopMirrorAll() {
+        h.removeCallbacks(mirrorExpiry);
+        mirrorParkedAt = 0;
         pendingPhoneLaunch = null;
         leaveDirectTouch();
         MirrorActivity ma = MirrorActivity.instance;

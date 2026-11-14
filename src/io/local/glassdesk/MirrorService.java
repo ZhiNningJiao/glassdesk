@@ -22,6 +22,7 @@ import android.view.Surface;
  *
  * 安卓规定：拿屏幕画面要用户在系统弹框里同意（MirrorConsentActivity），并且得在「录屏」类型的前台服务里拿。
  * 一次同意只能建一块虚拟屏，所以这块虚拟屏建好后一直留着，眼镜窗口来来去去只换它的 Surface。
+ * 会话本身也一直留着（插着眼镜期间 + 拔掉后 30 分钟，见 GlassService.parkMirror），映射不用每次点授权。
  */
 public class MirrorService extends Service {
     static final String TAG = "GlassDesk.Mirror";
@@ -34,12 +35,31 @@ public class MirrorService extends Service {
     private MediaProjection projection;
     private VirtualDisplay vd;
 
-    @Override public int onStartCommand(Intent i, int flags, int startId) {
-        Notification n = new Notification.Builder(this, GlassService.CHANNEL)
+    /**
+     * 常驻通知（录屏类前台服务必须有）。parked = 眼镜拔了、会话留着待命。
+     * 「结束映射」走 GlassService 的内部广播：立刻停掉会话，下次映射再点一次授权。
+     */
+    private Notification buildNotification(boolean parked) {
+        android.app.PendingIntent stop = android.app.PendingIntent.getBroadcast(this, 7,
+                new Intent(GlassService.ACTION_MIRROR_STOP).setPackage(getPackageName()),
+                android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Builder(this, GlassService.CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_view)
-                .setContentTitle("GlassDesk 正在把手机画面映射到眼镜")
+                .setContentTitle(parked ? "GlassDesk 映射待命" : "GlassDesk 正在把手机画面映射到眼镜")
+                .setContentText(parked ? "30 分钟内再插眼镜不用重新授权，之后自动结束"
+                        : "插着眼镜期间一直保留，映射不用每次授权")
                 .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "结束映射", stop).build())
                 .build();
+    }
+
+    void setParked(boolean parked) {
+        try { getSystemService(NotificationManager.class).notify(NOTIF_ID, buildNotification(parked)); }
+        catch (Exception e) { Log.w(TAG, "notification " + e); }
+    }
+
+    @Override public int onStartCommand(Intent i, int flags, int startId) {
+        Notification n = buildNotification(false);
         // 安卓 14 起：必须先进前台服务，才能拿 MediaProjection
         startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         Intent data = i == null ? null : i.getParcelableExtra(EXTRA_DATA, Intent.class);

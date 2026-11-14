@@ -109,6 +109,29 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback, 
         if (m != null) m.detach();
     }
 
+    /** 在眼镜上看得见（onStart 到 onStop 之间） */
+    volatile boolean visible;
+
+    @Override protected void onStart() {
+        super.onStart();
+        visible = true;
+    }
+
+    /** 露出来 = 你在看手机画面：手机自动变直接触摸 */
+    @Override protected void onResume() {
+        super.onResume();
+        GlassService s = GlassService.instance;
+        if (s != null) s.onMirrorWindowShown();
+    }
+
+    /** 被眼镜上别的 App 盖住：手机自动回到黑屏触控板（自己关掉的不算） */
+    @Override protected void onStop() {
+        visible = false;
+        super.onStop();
+        GlassService s = GlassService.instance;
+        if (s != null && !isFinishing()) s.onMirrorWindowHidden();
+    }
+
     @Override protected void onDestroy() {
         dm.unregisterDisplayListener(this);
         if (instance == this) instance = null;

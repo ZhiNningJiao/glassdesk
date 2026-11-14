@@ -198,10 +198,8 @@ final class Touchpad {
             recentsWm = wc.getSystemService(WindowManager.class);
             recentsWm.addView(dim, lp);
             recents = dim;
-            // 光标要盖在多任务层上面：重新挂一次光标窗口
-            if (pointer != null && pointerWm != null) {
-                try { pointerWm.removeView(pointer); pointerWm.addView(pointer, pointerLp); } catch (Exception ignored) { }
-            }
+            if (dock != null) dock.hide();
+            raisePointer();                                            // 光标要盖在多任务层上面
         } catch (Exception e) {
             Log.w(TAG, "recents failed " + e);
         }
@@ -279,7 +277,8 @@ final class Touchpad {
         gyroOn = !"touchpad".equals(svc.prefs().getString("pointer_mode", "gyro"));
         startGyro();
         if (d != null) showPill(d);
-        h.postDelayed(() -> showHint(gyroOn ? "陀螺仪模式 · 四指轻点切换" : "触控板模式 · 四指轻点切换"), 800);
+        dock = new Dock(svc, this, d, screenH);
+        h.postDelayed(() -> showHint((gyroOn ? "陀螺仪模式" : "触控板模式") + " · 四指轻点切换 · 光标移到最底边呼出任务栏"), 800);
     }
 
     // ---------------- 模式：陀螺仪 / 触控板 ----------------
@@ -539,11 +538,21 @@ final class Touchpad {
         Log.i(TAG, "voice key: no keyboard on glasses");
     }
 
+    private Dock dock;
+
     private void placePointer() {
         if (pointerLp == null) return;
         pointerLp.x = Math.round(px);
         pointerLp.y = Math.round(py);
         if (pointer != null && pointer.isAttachedToWindow()) pointerWm.updateViewLayout(pointer, pointerLp);
+        if (dock != null && recents == null) dock.onPointer(px, py);
+    }
+
+    /** 新的无障碍层（多任务、任务栏）盖上来之后，把光标窗口重新挂一次，保持在最上面 */
+    void raisePointer() {
+        if (pointer != null && pointerWm != null) {
+            try { pointerWm.removeView(pointer); pointerWm.addView(pointer, pointerLp); } catch (Exception ignored) { }
+        }
     }
 
     private void setPressedLook(boolean on) {
@@ -583,6 +592,7 @@ final class Touchpad {
     }
 
     void destroy() {
+        if (dock != null) { dock.destroy(); dock = null; }
         hideRecents();
         removeHint();
         if (pill != null && pillWm != null) {

@@ -17,8 +17,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- 增强模式：GlassDesk 自己当 adb 客户端，只连手机本机的 127.0.0.1:5555（见 AdbClient.java），不访问外网 -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- 增强模式：Shizuku 靠这条声明认出客户端、把 binder 送过来（官方 aar 合并清单时自动加，我们手动拆的 jar 得自己写） -->
-    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <!-- 恢复窗口时要能启动任意有桌面图标的 App -->
     <queries>
@@ -76,16 +74,6 @@
             android:name=".MirrorService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
-
-        <!-- 增强模式：Shizuku 把它的 binder 送到这里 -->
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="io.local.glassdesk.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
 
         <!-- 下拉快捷开关「眼镜模式」：像飞行模式一样的总开关 -->
         <service
