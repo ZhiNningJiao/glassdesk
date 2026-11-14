@@ -162,11 +162,53 @@ public class MainActivity extends Activity {
                     .remove("session").apply();
             refresh();
         });
+        addButton(col, "导出诊断日志（出问题时点，回家让 Claude 用 adb 拉）", this::exportLogs);
         addButton(col, "刷新", this::refresh);
 
         ScrollView sv = new ScrollView(this);
         sv.addView(col);
         setContentView(sv);
+    }
+
+    private String batteryLog() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(getSharedPreferences("glassdesk", MODE_PRIVATE).getString("battery_log", "[]"));
+            for (int i = arr.length() - 1; i >= 0 && i >= arr.length() - 3; i--) {
+                org.json.JSONObject o = arr.getJSONObject(i);
+                long min = o.optLong("min");
+                int from = o.optInt("from"), to = o.optInt("to");
+                sb.append(new java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.CHINA).format(new java.util.Date(o.optLong("at"))))
+                        .append("  ").append(min).append(" 分钟  ").append(from).append("% → ").append(to).append('%')
+                        .append(o.optBoolean("chg") ? "（充着电）" : "（每小时约 " + Math.round((from - to) * 60f / Math.max(1, min)) + "%）")
+                        .append('\n');
+            }
+        } catch (Exception ignored) { }
+        return sb.length() == 0 ? "（还没有，插拔一次眼镜就有）\n" : sb.toString();
+    }
+
+    /** 自己进程的 logcat + 状态快照，写到 Android/data/io.local.glassdesk/files/logs/ */
+    private void exportLogs() {
+        new Thread(() -> {
+            String path;
+            try {
+                java.io.File dir = getExternalFilesDir("logs");
+                String ts = new java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.ROOT).format(new java.util.Date());
+                java.io.File f = new java.io.File(dir, "glassdesk-" + ts + ".txt");
+                Process p = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-v", "time"});
+                byte[] logs;
+                try (java.io.InputStream in = p.getInputStream()) { logs = in.readAllBytes(); }
+                try (java.io.FileOutputStream o = new java.io.FileOutputStream(f)) {
+                    o.write(("=== 状态 ===\n" + status.getText() + "\n=== logcat（GlassDesk 自己的进程）===\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    o.write(logs);
+                }
+                path = f.getAbsolutePath();
+            } catch (Exception e) {
+                path = "失败：" + e;
+            }
+            String msg = path;
+            runOnUiThread(() -> android.widget.Toast.makeText(this, "已导出：" + msg, android.widget.Toast.LENGTH_LONG).show());
+        }, "glassdesk-export").start();
     }
 
     private Button addButton(LinearLayout col, String label, Runnable r) {
@@ -212,6 +254,13 @@ public class MainActivity extends Activity {
             sb.append("黑屏：").append(s.blackoutOn() ? "开" : "关").append('\n');
             sb.append("最近：").append(s.lastEvent).append('\n');
         }
+        sb.append("增强模式：").append(Shell.status()).append('\n');
+        sb.append("\n眼镜耗电（最近几次）：\n").append(batteryLog());
+        sb.append("\n最近事件：\n");
+        java.util.List<String> ev;
+        synchronized (GlassService.EVENTS) { ev = new java.util.ArrayList<>(GlassService.EVENTS); }
+        if (ev.isEmpty()) sb.append("（无）\n");
+        for (int i = ev.size() - 1; i >= 0 && i >= ev.size() - 15; i--) sb.append(ev.get(i));
         sb.append("\n上次的窗口：\n").append(getSharedPreferences("glassdesk", MODE_PRIVATE)
                 .getString("session", "（无）")).append('\n');
         status.setText(sb);

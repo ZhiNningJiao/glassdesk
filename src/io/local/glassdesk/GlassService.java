@@ -145,7 +145,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_SIM.equals(a)) {
                 prefs().edit().putBoolean("sim_glasses", i.getBooleanExtra("on", false)).apply();
                 lastEvent = "模拟眼镜 " + (simGlasses() ? "开" : "关");
-                Log.i(TAG, lastEvent);
+                logEvent(lastEvent);
                 if (simGlasses()) scan();
             } else if (ACTION_ADBTRUST.equals(a)) {
                 if (blackoutOn()) setBlackoutByUser(false);
@@ -434,6 +434,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
         prefs().edit().putString("entered", key).apply();
         unparkMirror();
+        plugAt = System.currentTimeMillis();
+        plugBattery = batteryPct();
         atRisk.clear();
         openLauncherOn(null);                       // 先把 GlassDesk 桌面垫在最底下
         h.postDelayed(() -> restore(id), 900);
@@ -463,7 +465,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             if (la != null) la.finishAndRemoveTask();
             lastEvent = "眼镜模式已关闭，手机恢复原样";
         }
-        Log.i(TAG, lastEvent);
+        logEvent(lastEvent);
         ModeTile.refresh(this);
     }
 
@@ -491,6 +493,65 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 .build();
         try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_MODE, n); }
         catch (Exception e) { Log.w(TAG, "mode notification failed " + e); }
+    }
+
+    // ---------------- 事件记录和耗电：地铁上出了问题，回家能复盘 ----------------
+    //  关键事件追加到 Android/data/io.local.glassdesk/files/events.log（满 256KB 轮换成 .1），
+    //  主页显示最近 40 条；每次插拔记一笔用了多久、掉了多少电。
+
+    static final java.util.ArrayDeque<String> EVENTS = new java.util.ArrayDeque<>();
+    private long plugAt = 0;
+    private int plugBattery = -1;
+
+    void logEvent(String msg) {
+        Log.i(TAG, msg);
+        String line = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.ROOT).format(new java.util.Date())
+                + "  " + msg + "\n";
+        synchronized (EVENTS) {
+            EVENTS.addLast(line);
+            while (EVENTS.size() > 40) EVENTS.removeFirst();
+        }
+        try {
+            File f = new File(getExternalFilesDir(null), "events.log");
+            if (f.length() > 256 * 1024) {
+                File old = new File(f.getPath() + ".1");
+                //noinspection ResultOfMethodCallIgnored
+                old.delete();
+                //noinspection ResultOfMethodCallIgnored
+                f.renameTo(old);
+            }
+            try (FileOutputStream o = new FileOutputStream(f, true)) { o.write(line.getBytes(StandardCharsets.UTF_8)); }
+        } catch (Exception ignored) { }
+    }
+
+    int batteryPct() {
+        android.os.BatteryManager bm = getSystemService(android.os.BatteryManager.class);
+        return bm == null ? -1 : bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+    }
+
+    private boolean charging() {
+        android.os.BatteryManager bm = getSystemService(android.os.BatteryManager.class);
+        return bm != null && bm.isCharging();
+    }
+
+    /** 拔眼镜时记一笔：用了几分钟、电量从多少到多少（充着电的不算耗电） */
+    private void recordBatterySession() {
+        if (plugAt == 0 || plugBattery < 0) return;
+        long min = (System.currentTimeMillis() - plugAt) / 60_000L;
+        int now = batteryPct();
+        boolean chg = charging();
+        plugAt = 0;
+        if (min < 3 || now < 0) return;
+        try {
+            JSONArray arr = new JSONArray(prefs().getString("battery_log", "[]"));
+            JSONObject o = new JSONObject();
+            o.put("at", System.currentTimeMillis()).put("min", min).put("from", plugBattery).put("to", now).put("chg", chg);
+            arr.put(o);
+            while (arr.length() > 10) arr.remove(0);
+            prefs().edit().putString("battery_log", arr.toString()).apply();
+        } catch (Exception ignored) { }
+        logEvent("眼镜用了 " + min + " 分钟，电量 " + plugBattery + "% → " + now + "%"
+                + (chg ? "（充着电）" : "（每小时约 " + Math.round((plugBattery - now) * 60f / min) + "%）"));
     }
 
     // ---------------- 增强模式的端口：每 30 秒查一次（主线程不能碰网络） ----------------
@@ -565,16 +626,17 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     @Override public void onDisplayAdded(int id) {
-        Log.i(TAG, "display added " + id);
+        logEvent("display added " + id);
         h.postDelayed(() -> acceptCastDialog(), 600);
         h.postDelayed(() -> onGlassesCandidate(id, 0), 1200);
     }
 
     @Override public void onDisplayRemoved(int id) {
-        Log.i(TAG, "display removed " + id);
+        logEvent("display removed " + id);
         if (id != glassesId) return;
         h.removeCallbacks(snapshotTask);   // 拔出过程中窗口被挪走，不能把「空」记成上次
         glassesId = -1;
+        recordBatterySession();
         pendingUnlock = false;
         restoring = false;
         fsInFlight.clear();
@@ -599,7 +661,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             if (!risky.isEmpty()) showStuckNotification(risky);
             h.postDelayed(this::goPhoneHome, 900);
         }
-        Log.i(TAG, lastEvent);
+        logEvent(lastEvent);
     }
 
     /** 增强模式：拔出后把从眼镜回来、尺寸不对的任务修好（不关掉 App），修不好的从多任务里移除 */
@@ -616,7 +678,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             h.post(() -> {
                 lastEvent = stuck.isEmpty() ? "眼镜已拔出，没有卡尺寸的窗口"
                         : "眼镜已拔出：修好 " + fixed + (removed.isEmpty() ? "" : "，移除 " + removed);
-                Log.i(TAG, lastEvent);
+                logEvent(lastEvent);
                 goPhoneHome();
             });
         }, "glassdesk-repair").start();
@@ -674,7 +736,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             lastCastClick = System.currentTimeMillis();
             boolean ok = btn.performAction(AccessibilityNodeInfo.ACTION_CLICK);
             lastEvent = "自动点了「开始投屏」" + (ok ? "" : "（失败）");
-            Log.i(TAG, lastEvent);
+            logEvent(lastEvent);
             castLoop = false;
             return;
         }
@@ -875,7 +937,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         Log.d(TAG, "fs? " + pkg + " win=" + windowId + " " + wb.toShortString() + " caption="
                 + (c == null ? "null" : c.bounds.toShortString()) + " top=" + topAppPkg() + " clicks=" + clicks + " try=" + attempt);
         if (c != null && c.spansDisplay(fullRect())) {
-            if (clicks > 0) { lastEvent = "已全屏 " + pkg + "（点了 " + clicks + " 次）"; Log.i(TAG, lastEvent); }
+            if (clicks > 0) { lastEvent = "已全屏 " + pkg + "（点了 " + clicks + " 次）"; logEvent(lastEvent); }
             fsDone.put(windowId, wb);
             fsInFlight.remove(windowId);
             atRisk.remove(pkg);
@@ -883,7 +945,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             // 映射类 App（微信、抖音）被别的路径开到了眼镜上：现在是干净全屏，挪回手机不会卡尺寸 → 挪回去并映射
             if (isMirrorApp(pkg) && !restoring && !directTouch) {
                 lastEvent = pkg + " 开到了眼镜上，挪回手机并映射";
-                Log.i(TAG, lastEvent);
+                logEvent(lastEvent);
                 h.postDelayed(() -> openMirrored(pkg, null), 200);
             }
             return;
@@ -1045,7 +1107,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (i >= 0) { session.remove(i); saveSession(session); }
         atRisk.remove(best);
         lastEvent = "关闭了 " + best + "，不再恢复";
-        Log.i(TAG, lastEvent);
+        logEvent(lastEvent);
     }
 
     /**
@@ -1059,10 +1121,14 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (arr.length() == 0) { lastEvent = "眼镜模式（没有上次的窗口）"; return; }
         restoring = true;
         restoreQueue.clear();
-        for (int i = 0; i < arr.length(); i++) {
+        // 插上秒开：只恢复最后在用的那一个（session 末尾 = 最近在最上面），其余的在桌面「最近」和任务栏里，点到才开。
+        // 以前全部恢复：7 个 App 每个要点两下最大化，近 30 秒，眼镜里窗口一个个闪。
+        for (int i = arr.length() - 1; i >= 0 && restoreQueue.isEmpty(); i--) {
             JSONObject o = arr.optJSONObject(i);
             String p = o == null ? "" : o.optString("pkg");
-            if (!p.isEmpty() && !isMirrorApp(p)) restoreQueue.add(p);     // 映射类 App 留在手机上，不挪到眼镜
+            if (!p.isEmpty() && !isMirrorApp(p) && getPackageManager().getLaunchIntentForPackage(p) != null) {
+                restoreQueue.add(p);                                       // 映射类 App 留在手机上，不挪到眼镜
+            }
         }
         restoreTotal = restoreQueue.size();
         h.postDelayed(this::restoreNext, 400);
@@ -1083,7 +1149,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (pkg == null) {
             restoreQueue.clear();
             if (restoring && glassesId != -1) {
-                lastEvent = "已恢复 " + restoreTotal + " 个窗口";
+                lastEvent = "已恢复上次的窗口";
                 h.postDelayed(this::snapshot, 800);
                 h.removeCallbacks(riskCheck);
                 h.postDelayed(riskCheck, 1500);
@@ -1175,7 +1241,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             }
         }
         lastEvent = "映射 " + pkg;
-        Log.i(TAG, lastEvent);
+        logEvent(lastEvent);
     }
 
     private void launchOnPhone(String pkg) {
@@ -1202,7 +1268,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         h.post(() -> {
             pendingPhoneLaunch = null;
             lastEvent = "没有授权屏幕映射";
-            Log.i(TAG, lastEvent);
+            logEvent(lastEvent);
             backToGlasses();
         });
     }
@@ -1464,7 +1530,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private android.hardware.SensorEventListener proxListener;
     private final Runnable proxCovered = () -> {
         lastEvent = "手机被挡住（放兜里了？），回到眼镜";
-        Log.i(TAG, lastEvent);
+        logEvent(lastEvent);
         backToGlasses();
     };
     private final Runnable idleCheck = new Runnable() {
@@ -1472,7 +1538,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             if (!directTouch) return;
             if (System.currentTimeMillis() - lastDirectTouch > 10 * 60_000L) {
                 lastEvent = "10 分钟没碰手机，回到眼镜";
-                Log.i(TAG, lastEvent);
+                logEvent(lastEvent);
                 backToGlasses();
                 return;
             }
@@ -1614,7 +1680,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             Display d = dm.getDisplay(glassesId);
             if (d == null || d.getState() != Display.STATE_ON) return;
             lastEvent = "映射窗口被盖住（眼镜最上层：" + topAppPkg() + "），手机回到触控板";
-            Log.i(TAG, lastEvent);
+            logEvent(lastEvent);
             backToGlasses();
         }, 500);
     }
@@ -1725,7 +1791,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         } catch (Exception e) {
             lastEvent = "dump 失败 " + e;
         }
-        Log.i(TAG, lastEvent);
+        logEvent(lastEvent);
     }
 
     private void dumpNode(AccessibilityNodeInfo n, StringBuilder sb, int depth) {
