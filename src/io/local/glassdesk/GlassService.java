@@ -335,8 +335,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     String closablePkg() { return Shell.ready() ? topUserAppOnGlasses() : null; }
 
     /**
-     * 顶栏「📲 入映射」：在眼镜上看着不对劲（比如字被切掉）的 App，加进映射名单，马上改到手机主屏上跑、
-     * 画面映射到眼镜；以后从眼镜打开它也都走映射。加错了：映射时点手机上的 👓 悬浮球 →「回眼镜跑」。
+     * 顶栏「📲 加入映射」：在眼镜上看着不对劲（比如字被切掉）的 App，加进映射名单，马上改到手机主屏上跑、
+     * 画面映射到眼镜；以后从眼镜打开它也都走映射。成对的「移出映射」在映射时 👓 悬浮球面板第一行。
      */
     void addToMirror(String pkg) {
         if (pkg == null || glassesId == -1) return;
@@ -358,7 +358,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }
     }
 
-    /** 悬浮球「回眼镜跑」：从映射名单拿掉，回到眼镜上直接开它 */
+    /** 悬浮球「👓 移出映射」：从映射名单拿掉，回到眼镜上直接开它 */
     void removeFromMirror(String pkg) {
         if (pkg == null) return;
         Set<String> n = new HashSet<>(mirrorPkgs());
@@ -1781,7 +1781,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     //  放在内容区又会压住 App 自己的按钮，所以做成可拖动的小圆球：默认贴左边缘中间（抖音的按钮在右边），
     //  哪里碍事就拖走，位置记住。悬浮层会被映射进眼镜（实测），看着眼镜就能点。
     //  点一下展开面板，按「在哪儿跑」分组，一个面板在手机和眼镜之间任意跳：
-    //    操作：👓 回到眼镜 · 🏠 手机桌面 · 🔔 通知
+    //    操作：👓 回到眼镜 · 👓 移出映射（手机上正开着映射 App 时；有它时下一行才是 🏠 手机桌面 · 🔔 通知）
     //    手机上：映射名单里的 App（点了在手机上切过去，留在映射里）
     //    眼镜上：最近在眼镜上用过的 App（点了回到眼镜并打开它）
     //  6 秒不点自动收起。
@@ -1874,16 +1874,18 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
         android.widget.LinearLayout ops = ballRow(wc);
         ops.addView(ballChip(wc, "👓 回到眼镜", this::backToGlasses));
-        ops.addView(ballChip(wc, "🏠 手机桌面", () -> { setBallExpanded(false); goPhoneHome(); }));
-        ops.addView(ballChip(wc, "🔔 通知", () -> { backToGlasses(); openLauncherOn("通知"); }));
-        ballMenu.addView(ops);
-        // 手机上正开着的映射 App：加错了（或者它在眼镜上其实正常），一下改回在眼镜上跑
+        // 和眼镜顶栏的「📲 加入映射」成对：手机上正开着的映射 App，加错了（或者它在眼镜上其实正常）就点。
+        // 手机屏只有 360dp 宽、球还占一块，四个放一行挤不下 → 有它时「桌面、通知」挪到下一行
         String cur = topPkgOn(Display.DEFAULT_DISPLAY);
+        android.widget.LinearLayout ops2 = ops;
         if (cur != null && mirrorPkgs().contains(cur)) {
-            android.widget.LinearLayout undo = ballRow(wc);
-            undo.addView(ballChip(wc, "↩ " + appLabel(cur) + " 移出映射，回眼镜跑", () -> removeFromMirror(cur)));
-            ballMenu.addView(undo);
+            ops.addView(ballChip(wc, "👓 移出映射", () -> removeFromMirror(cur)));
+            ballMenu.addView(ops);
+            ops2 = ballRow(wc);
         }
+        ops2.addView(ballChip(wc, "🏠 手机桌面", () -> { setBallExpanded(false); goPhoneHome(); }));
+        ops2.addView(ballChip(wc, "🔔 通知", () -> { backToGlasses(); openLauncherOn("通知"); }));
+        ballMenu.addView(ops2);
 
         List<String> phone = new ArrayList<>(mirrorPkgs());
         java.util.Collections.sort(phone);

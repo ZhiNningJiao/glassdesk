@@ -303,9 +303,10 @@ final class Touchpad {
     }
 
     // ---------------- 眼镜顶栏：平时藏着，光标碰到最顶边才滑出来（和底部任务栏一样） ----------------
-    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量] | 某 App [📲 入映射] [✕ 关闭]，用光标点
+    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量] | 某 App [📲 加入映射] [✕ 关闭]，用光标点
     //  后面三个只在眼镜最上层是普通 App 时出现：
-    //   - 入映射：看着不对劲（字被切掉之类）就点，加进映射名单、马上改到手机主屏上跑；
+    //   - 加入映射：看着不对劲（字被切掉之类）就点，加进映射名单、马上改到手机主屏上跑；
+    //     成对的「移出映射」在映射时手机上 👓 悬浮球面板的第一行（映射时眼镜上没有光标，点的是手机）；
     //   - 关闭：眼镜屏默认全屏后全屏 App 没有系统标题栏了，关 App 的 ✕ 挪到这里（要增强模式）。
 
     static final long PILL_REVEAL_MS = 120, PILL_HIDE_MS = 450;
@@ -391,7 +392,7 @@ final class Touchpad {
             pillMirror.setTextColor(0xFF8AB4F8);
             pillMirror.setTextSize(13);
             pillMirror.setPadding(ph, pv, ph, pv);
-            pillMirror.setText("📲 入映射");
+            pillMirror.setText("📲 加入映射");
             pillMirror.setOnClickListener(v -> {
                 String p = pillAppPkg;
                 setPillShown(false);
