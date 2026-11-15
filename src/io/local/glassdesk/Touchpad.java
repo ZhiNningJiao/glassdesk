@@ -34,8 +34,11 @@ import android.widget.LinearLayout;
  *  双指按住 0.6s → 按眼镜上 Typeless 键盘的麦克风（开始/结束说话）
  *  三指轻点 → 眼镜启动器；三指按住 1s → 退出黑屏触控板
  *  四指轻点 → 切换「陀螺仪 / 触控板」模式（眼镜上会提示当前模式）
- *  手机陀螺仪 = 空鼠：转动/倾斜手机移动光标，轻点屏幕 = 点击，按住屏幕再转 = 拖拽
- * 注入用无障碍 dispatchGesture + setDisplayId(眼镜)。
+ *  手机陀螺仪 = 空鼠：转动/倾斜手机移动光标。陀螺仪模式下手机屏分区，单手拇指就能用（见「分区」一节）：
+ *      上方：桌面 | 多任务；中间：左键 | 滚轮 | 右键(返回)；最下面：复位
+ *      左键是真鼠标：手指按下 = 鼠标键按下，按着转手机 = 拖，松手 = 抬起
+ * 注入：有 shell 小服务时走真鼠标（悬停、按键、滚轮）；没有时退回无障碍 dispatchGesture + setDisplayId(眼镜)。
+ * 上面这些多指手势是触控板模式的；陀螺仪模式下多指手势照样能用（第二根手指落下时分区动作作废）。
  */
 final class Touchpad {
     static final String TAG = "GlassDesk.Touchpad";
@@ -283,7 +286,7 @@ final class Touchpad {
             catch (Exception ignored) { }
             if (wheelUnit < 8) wheelUnit = 64f;
         }
-        h.postDelayed(() -> showHint((gyroOn ? "陀螺仪模式" : "触控板模式") + " · 四指轻点切换 · 光标移到最底边呼出任务栏"), 800);
+        h.postDelayed(() -> showHint(gyroOn ? "陀螺仪模式 · 手机屏：左键 / 滚轮 / 返回，最下面复位" : "触控板模式 · 四指轻点切到陀螺仪"), 800);
     }
 
     // ---------------- 模式：陀螺仪 / 触控板 ----------------
@@ -293,7 +296,8 @@ final class Touchpad {
     void setGyro(boolean on) {
         gyroOn = on;
         svc.prefs().edit().putString("pointer_mode", on ? "gyro" : "touchpad").apply();
-        showHint(on ? "陀螺仪模式：转动手机移动光标" : "触控板模式：手指滑动移动光标");
+        showHint(on ? "陀螺仪模式：转动手机移动光标，手机屏分左键/滚轮/返回，最下面复位" : "触控板模式：手指滑动移动光标");
+        if (zoneView != null) zoneView.invalidate();
         updatePill();
         Log.i(TAG, "mode " + (on ? "gyro" : "touchpad"));
     }
@@ -472,15 +476,14 @@ final class Touchpad {
     // ---------------- 手机陀螺仪 = 空鼠 ----------------
     //  左右：绕「竖直方向」的角速度（用重力投影，手机竖着拿/平着拿都对）
     //  上下：绕手机自身 X 轴（屏幕左右方向那根轴）的角速度
-    //  手指刚按下的 150ms 冻结光标：点击时手抖不跑偏；按住进入拖拽后放开，转手机 = 拖
+    //  按下时不冻结光标（我要「真鼠标」手感：按下那一刻光标在哪就按在哪，按着转手机就是拖）
 
-    static final float GYRO_GAIN = 1500f;      // 像素 / 弧度
+    static final float GYRO_GAIN = 2250f;      // 像素 / 弧度（2026-11-15 我要比 1500 灵敏 1.5 倍）
     static final float GYRO_DEADZONE = 0.025f; // 弧度/秒，过滤手的微颤
     boolean gyroOn = true;
     private android.hardware.SensorManager sm;
     private final float[] grav = {0, 9.8f, 0};
     private long lastGyroNs;
-    private long freezeUntil;
 
     private final android.hardware.SensorEventListener gyro = new android.hardware.SensorEventListener() {
         @Override public void onSensorChanged(android.hardware.SensorEvent ev) {
@@ -493,7 +496,6 @@ final class Touchpad {
             if (last == 0 || !gyroOn) return;
             float dt = (ev.timestamp - last) / 1e9f;
             if (dt <= 0 || dt > 0.1f) return;
-            if (SystemClock.uptimeMillis() < freezeUntil) return;
             if (maxFingers >= 2) return;                    // 多指手势时不动光标
             float gn = (float) Math.sqrt(grav[0] * grav[0] + grav[1] * grav[1] + grav[2] * grav[2]);
             if (gn < 1) return;
@@ -567,11 +569,57 @@ final class Touchpad {
     private boolean mouse() { return Server.alive(); }
 
     private void hover() {
-        if (!mouse() || holding || maxFingers >= 2) return;
+        if (!mouse()) return;
         long now = SystemClock.uptimeMillis();
         if (now - lastHover < 12) return;
+        if (btnDown) {                                   // 左键按着：光标移动 = 拖
+            lastHover = now;
+            Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_MOVE, px, py, MotionEvent.BUTTON_PRIMARY, 0, 0, btnDownAt);
+            return;
+        }
+        if (holding || maxFingers >= 2) return;
         lastHover = now;
         Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_HOVER_MOVE, px, py, 0, 0, 0, 0);
+    }
+
+    // ---------------- 真鼠标左键 ----------------
+    //  手指按下 = 鼠标键按下（DOWN + BUTTON_PRESS），手指一直按着 = 键一直按着，光标走 = 拖，松手 = 抬起。
+    //  App 自己按「按下多久」区分点击/长按，和接了一只真鼠标一样。
+
+    private boolean btnDown;
+    private long btnDownAt;
+
+    private void pressLeft() {
+        if (mouse()) {
+            btnDown = true;
+            btnDownAt = SystemClock.uptimeMillis();
+            setPressedLook(true);
+            Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_DOWN, px, py, MotionEvent.BUTTON_PRIMARY, 0, 0, btnDownAt);
+            Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_BUTTON_PRESS, px, py, MotionEvent.BUTTON_PRIMARY, 0, 0, btnDownAt);
+        } else if (!gestureInFlight) {
+            startInjected(px, py, false);                // 没有小服务：注入的手指也是立刻按下
+        }
+    }
+
+    /** cancel = 第二根手指落下，这一下作废（不能变成一次点击） */
+    private void releaseLeft(boolean cancel, long heldMs, boolean moved) {
+        if (btnDown) {
+            long t = btnDownAt;
+            btnDown = false;
+            if (cancel) {
+                Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_CANCEL, px, py, 0, 0, 0, t);
+            } else {
+                Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_BUTTON_RELEASE, px, py, 0, 0, 0, t);
+                Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_UP, px, py, 0, 0, 0, t);
+            }
+            setPressedLook(false);
+            lastHover = 0;
+            hover();
+        } else if (holding) {
+            // 手势注入的退路：快速松手是点击，不要被凑成长按
+            if (heldMs < HOLD_MS || moved) dragMoved = true;
+            endHold();
+        }
     }
 
     /** 双指位移 → 滚轮。和触屏一样「内容跟着手指走」 */
@@ -650,6 +698,11 @@ final class Touchpad {
     }
 
     void destroy() {
+        if (btnDown) releaseLeft(true, 0, true);         // 别把眼镜上的鼠标键留在按下状态
+        if (zoneView != null && zoneView.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) zoneView.getParent()).removeView(zoneView);
+        }
+        zoneView = null;
         if (dock != null) { dock.destroy(); dock = null; }
         hideRecents();
         removeHint();
@@ -667,7 +720,13 @@ final class Touchpad {
 
     // ---------------- 手机屏手势 ----------------
 
-    void attachHaptics(View v) { hapticView = v; }
+    void attachHaptics(View v) {
+        hapticView = v;
+        if (v instanceof android.view.ViewGroup) {
+            zoneView = new ZoneView(v.getContext());
+            ((android.view.ViewGroup) v).addView(zoneView, 0, new android.view.ViewGroup.LayoutParams(-1, -1));
+        }
+    }
 
     private void haptic(int kind) {
         if (hapticView != null) hapticView.performHapticFeedback(kind, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
@@ -690,7 +749,197 @@ final class Touchpad {
         return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
     }
 
+    // ---------------- 分区（陀螺仪模式，单手拇指） ----------------
+    //  手机竖着拿，拇指够得着的中段做三个键；上方不好够，放不常用的；最下面拇指往下一勾就是复位。
+    //  拇指要歇着就搭在中间滚轮上（按着不动什么都不发生）。
+
+    static final float Z_TOP = 0.24f, Z_BOTTOM = 0.84f, Z_LEFT = 0.40f, Z_RIGHT = 0.60f;
+    static final int Z_NONE = 0, Z_LEFT_BTN = 1, Z_WHEEL = 2, Z_RIGHT_BTN = 3, Z_RECENTER = 4, Z_HOME = 5, Z_RECENTS = 6;
+    static final float WHEEL_TICK_PX = 56f;      // 滚轮每走这么多（手机像素）震一下，像真滚轮的段落感
+    private int zone;
+    private float wheelTick;
+    private ZoneView zoneView;
+
+    private boolean zoneMode() { return gyroOn && hapticView != null && hapticView.getWidth() > 0; }
+
+    private int zoneAt(float x, float y) {
+        int w = hapticView.getWidth(), hh = hapticView.getHeight();
+        if (y < hh * Z_TOP) return x < w / 2f ? Z_HOME : Z_RECENTS;
+        if (y >= hh * Z_BOTTOM) return Z_RECENTER;
+        if (x < w * Z_LEFT) return Z_LEFT_BTN;
+        if (x >= w * Z_RIGHT) return Z_RIGHT_BTN;
+        return Z_WHEEL;
+    }
+
+    /** 处理了返回 true；返回 false 交给原来的触控板手势（多指） */
+    private boolean onZoneTouch(MotionEvent e) {
+        int a = e.getActionMasked();
+        long now = SystemClock.uptimeMillis();
+        if (a == MotionEvent.ACTION_DOWN) {
+            stopInertia();
+            zone = zoneAt(e.getX(), e.getY());
+            // 多指手势要用的状态也在这里备好（第二根手指落下时交给原来的逻辑）
+            maxFingers = 1;
+            downTime = now;
+            lastX = lastCx = e.getX();
+            lastY = lastCy = e.getY();
+            totalMove = 0;
+            threeHoldFired = false;
+            twoHoldFired = false;
+            scrollAccum = 0;
+            twoMode = TWO_UNDECIDED;
+            edge = EDGE_NONE;
+            flickCandidate = false;
+            wheelTick = 0;
+            if (zoneView != null) zoneView.press(zone);
+            switch (zone) {
+                case Z_LEFT_BTN:
+                    haptic(HapticFeedbackConstants.VIRTUAL_KEY);
+                    pressLeft();
+                    break;
+                case Z_RECENTER:
+                    haptic(HapticFeedbackConstants.LONG_PRESS);
+                    recenter();
+                    break;
+                case Z_WHEEL:
+                    wheeling = mouse();
+                    wheelVx = wheelVy = 0;
+                    lastWheelAt = now;
+                    break;
+                default:
+                    break;
+            }
+            return true;
+        }
+        if (zone == Z_NONE) return false;
+        if (a == MotionEvent.ACTION_POINTER_DOWN) {
+            // 第二根手指：这一下的分区动作作废，按多指手势处理
+            if (zone == Z_LEFT_BTN) releaseLeft(true, now - downTime, true);
+            if (zone == Z_WHEEL) { stopInertia(); if (holding && scrolling) endHold(); }
+            zone = Z_NONE;
+            if (zoneView != null) zoneView.press(Z_NONE);
+            return false;
+        }
+        if (a == MotionEvent.ACTION_MOVE) {
+            float dx = e.getX() - lastX, dy = e.getY() - lastY;
+            lastX = e.getX();
+            lastY = e.getY();
+            totalMove += Math.abs(dx) + Math.abs(dy);
+            if (zone == Z_LEFT_BTN) {
+                // 按着左键再滑手指 = 用手指拖（比转手机细），和转手机拖是一回事
+                px = clamp(px + dx * DRAG_GAIN, 0, screenW - 1);
+                py = clamp(py + dy * DRAG_GAIN, 0, screenH - 1);
+                placePointer();
+                if (holding && !scrolling) { hx = px; hy = py; pumpHold(); }
+            } else if (zone == Z_WHEEL) {
+                wheelTick += Math.abs(dy) + Math.abs(dx);
+                if (wheelTick >= WHEEL_TICK_PX) { wheelTick %= WHEEL_TICK_PX; haptic(HapticFeedbackConstants.CLOCK_TICK); }
+                if (mouse()) {
+                    if (!wheeling) { wheeling = true; wheelVx = wheelVy = 0; lastWheelAt = now; }
+                    wheel(dx, dy);
+                } else {
+                    if (!holding && !gestureInFlight) startInjected(px, clamp(py, 12, screenH - 12), true);
+                    if (holding && scrolling) { hy = clamp(hy + dy * SCROLL_GAIN, 6, screenH - 6); pumpHold(); }
+                }
+            }
+            return true;
+        }
+        if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            long dt = now - downTime;
+            boolean tap = a == MotionEvent.ACTION_UP && totalMove < TAP_SLOP * 2 && dt < 600;
+            switch (zone) {
+                case Z_LEFT_BTN:
+                    releaseLeft(a == MotionEvent.ACTION_CANCEL, dt, totalMove >= TAP_SLOP);
+                    break;
+                case Z_WHEEL:
+                    if (wheeling && mouse() && totalMove > 0) h.post(inertia);
+                    else if (holding && scrolling) endHold();
+                    break;
+                case Z_RIGHT_BTN:
+                    if (tap) { haptic(HapticFeedbackConstants.KEYBOARD_TAP); back(); }
+                    break;
+                case Z_HOME:
+                    if (tap) { haptic(HapticFeedbackConstants.KEYBOARD_TAP); hideRecents(); goGlassesHome(); }
+                    break;
+                case Z_RECENTS:
+                    if (tap) { haptic(HapticFeedbackConstants.KEYBOARD_TAP); if (recentsShown()) hideRecents(); else showRecents(); }
+                    break;
+                default:
+                    break;
+            }
+            Log.i(TAG, "zone " + zone + " up tap=" + tap + " dt=" + dt + " ptr=" + Math.round(px) + "," + Math.round(py));
+            zone = Z_NONE;
+            maxFingers = 0;
+            if (zoneView != null) zoneView.press(Z_NONE);
+            return true;
+        }
+        return true;
+    }
+
+    /** 右键 = 返回：发给眼镜那块屏（小服务在时按返回键，不在时无障碍返回） */
+    private void back() {
+        if (recentsShown()) { hideRecents(); return; }
+        if (!(mouse() && Server.key(displayId, android.view.KeyEvent.KEYCODE_BACK))) {
+            svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+        }
+    }
+
+    /** 复位：光标回眼镜正中，此刻手机指的方向就算正前方（陀螺仪是相对的，回中就是复位） */
+    void recenter() {
+        px = screenW / 2f;
+        py = screenH / 2f;
+        placePointer();
+        showHint("已复位");
+        Log.i(TAG, "recenter");
+    }
+
+    /** 手机屏上把分区画出来（亮度最低也能看个轮廓），按下的那块亮一点 */
+    private final class ZoneView extends View {
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF r = new android.graphics.RectF();
+        private int pressed = Z_NONE;
+
+        ZoneView(Context c) {
+            super(c);
+            float d = c.getResources().getDisplayMetrics().density;
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(1.5f * d);
+            line.setColor(0xFF4A4A4A);
+            fill.setColor(0xFF262626);
+            text.setColor(0xFF6A6A6A);
+            text.setTextSize(18 * d);
+            text.setTextAlign(Paint.Align.CENTER);
+        }
+
+        void press(int z) {
+            if (pressed != z) { pressed = z; invalidate(); }
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            if (!gyroOn) return;
+            float w = getWidth(), hh = getHeight(), g = 10 * getResources().getDisplayMetrics().density;
+            float top = hh * Z_TOP, bot = hh * Z_BOTTOM, xl = w * Z_LEFT, xr = w * Z_RIGHT;
+            cell(c, Z_HOME, g, g, w / 2 - g / 2, top - g / 2, "桌面");
+            cell(c, Z_RECENTS, w / 2 + g / 2, g, w - g, top - g / 2, "多任务");
+            cell(c, Z_LEFT_BTN, g, top + g / 2, xl - g / 2, bot - g / 2, "左键");
+            cell(c, Z_WHEEL, xl + g / 2, top + g / 2, xr - g / 2, bot - g / 2, "滚轮");
+            cell(c, Z_RIGHT_BTN, xr + g / 2, top + g / 2, w - g, bot - g / 2, "返回");
+            cell(c, Z_RECENTER, g, bot + g / 2, w - g, hh - g, "复位");
+        }
+
+        private void cell(Canvas c, int z, float l, float t, float rr, float b, String label) {
+            r.set(l, t, rr, b);
+            float rad = 18 * getResources().getDisplayMetrics().density;
+            if (pressed == z) c.drawRoundRect(r, rad, rad, fill);
+            c.drawRoundRect(r, rad, rad, line);
+            c.drawText(label, r.centerX(), r.centerY() + text.getTextSize() / 3, text);
+        }
+    }
+
     boolean onTouch(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN ? zoneMode() && onZoneTouch(e) : zone != Z_NONE && onZoneTouch(e)) return true;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 stopInertia();
@@ -710,7 +959,6 @@ final class Touchpad {
                 threeHoldFired = false;
                 twoHoldFired = false;
                 scrollAccum = 0;
-                freezeUntil = SystemClock.uptimeMillis() + 150;     // 点击瞬间不让陀螺仪带跑光标
                 twoMode = TWO_UNDECIDED;
                 if (edge == EDGE_NONE) h.postDelayed(holdTimer, HOLD_MS);
                 return true;
