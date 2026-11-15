@@ -282,9 +282,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
      * 增强模式能用时用 shell 的 am start（2026-11-14 实测）：
      *  - 不弹 ColorOS 的「关联启动」框（那个框只拦 App 开 App，shell 开不拦；小红书验证过）；
      *  - 没在跑的 App 新开，系统记着它在眼镜上是全屏，直接就是干净全屏，不用点；
-     *  - 手机上已经在跑的 App 挪过去照旧是「全屏 + 旧尺寸」，还是要点两下最大化。带 --windowingMode 5
-     *    只偶尔（美团那次）变成小窗省一下，大多数时候系统不理；变成小窗时 fitOnDisplay 把出界/占满的拉回来。
-     *  - 眼镜屏已经默认全屏（glassesFs）时不带 --windowingMode：新开的直接干净全屏，挪过来的由小服务清尺寸。
+     *  - 手机上已经在跑的 App 挪过去可能是「全屏 + 旧尺寸」，ensureFullscreen 用 shell 看出来再修；
+     *    变成小窗时 fitOnDisplay 把出界/占满的拉回来。
+     *  - 不带 --windowingMode：眼镜屏默认全屏（系统记得住，2026-11-15 重插验证），新开、挪过来的
+     *    一般直接就是干净全屏，不会先闪一下小窗。（以前带 5 是为了偶尔省一次点击，现在反而多一次。）
      * 增强模式不能用、或 shell 开失败，就用普通的 startActivity。
      */
     void launchOnGlasses(android.content.ComponentName cn) {
@@ -294,7 +295,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (!Shell.ready() || !Shell.safe(comp)) { launchDirect(cn, g); return; }
         Rect full = fullRect();
         new Thread(() -> {
-            String out = Shell.run("am start --display " + g + (glassesFs ? "" : " --windowingMode 5") + " -f 0x10200000"
+            String out = Shell.run("am start --display " + g + " -f 0x10200000"
                     + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp);
             boolean ok = out != null && !out.matches("(?s).*(Error|Exception).*");
             Log.i(TAG, "眼镜上打开 " + comp + (ok ? "（shell）" : "：shell 失败，改用 startActivity " + out));
