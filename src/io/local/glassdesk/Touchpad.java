@@ -34,9 +34,9 @@ import android.widget.LinearLayout;
  *  双指按住 0.6s → 按眼镜上 Typeless 键盘的麦克风（开始/结束说话）
  *  三指轻点 → 眼镜启动器；三指按住 1s → 退出黑屏触控板
  *  四指轻点 → 切换「陀螺仪 / 触控板」模式（眼镜上会提示当前模式）
- *  手机陀螺仪 = 空鼠：转动/倾斜手机移动光标。陀螺仪模式下手机屏分区，单手拇指就能用（见「分区」一节）：
- *      上方：桌面 | 多任务；中间：左键 | 滚轮 | 右键(返回)；最下面：复位
- *      左键是真鼠标：手指按下 = 鼠标键按下，按着转手机 = 拖，松手 = 抬起
+ *  手机陀螺仪 = 空鼠：转动/倾斜手机移动光标（速度自适应低通滤波）。陀螺仪模式下手机屏分区（见「分区」一节）：
+ *      上方：桌面 | 多任务；中间一整块：点击（真鼠标：手指按下 = 键按下，按着转手机 = 拖，松手 = 抬起），
+ *      左右边缘往里滑 = 返回，双指滑 = 滚轮；最下面：复位
  * 注入：有 shell 小服务时走真鼠标（悬停、按键、滚轮）；没有时退回无障碍 dispatchGesture + setDisplayId(眼镜)。
  * 上面这些多指手势是触控板模式的；陀螺仪模式下多指手势照样能用（第二根手指落下时分区动作作废）。
  */
@@ -286,7 +286,7 @@ final class Touchpad {
             catch (Exception ignored) { }
             if (wheelUnit < 8) wheelUnit = 64f;
         }
-        h.postDelayed(() -> showHint(gyroOn ? "陀螺仪模式 · 手机屏：左键 / 滚轮 / 返回，最下面复位" : "触控板模式 · 四指轻点切到陀螺仪"), 800);
+        h.postDelayed(() -> showHint(gyroOn ? "陀螺仪模式 · 点 = 点击 · 双指滑 = 滚动 · 边缘往里滑 = 返回 · 光标碰顶边出顶栏" : "触控板模式 · 四指轻点切到陀螺仪"), 800);
     }
 
     // ---------------- 模式：陀螺仪 / 触控板 ----------------
@@ -296,18 +296,56 @@ final class Touchpad {
     void setGyro(boolean on) {
         gyroOn = on;
         svc.prefs().edit().putString("pointer_mode", on ? "gyro" : "touchpad").apply();
-        showHint(on ? "陀螺仪模式：转动手机移动光标，手机屏分左键/滚轮/返回，最下面复位" : "触控板模式：手指滑动移动光标");
+        showHint(on ? "陀螺仪模式：转手机移光标，点屏幕 = 点击，双指滑 = 滚动，边缘往里滑 = 返回，最下面复位" : "触控板模式：手指滑动移动光标");
         if (zoneView != null) zoneView.invalidate();
         updatePill();
         Log.i(TAG, "mode " + (on ? "gyro" : "touchpad"));
     }
 
-    // ---------------- 眼镜顶部常驻胶囊：[模式开关] [🔔 未读] ----------------
-    //  放在窗口标题栏正中（那里本来是空的拖动区），用光标点：左半切模式，右半打开通知
+    // ---------------- 眼镜顶栏：平时藏着，光标碰到最顶边才滑出来（和底部任务栏一样） ----------------
+    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量]，用光标点
 
+    static final long PILL_REVEAL_MS = 120, PILL_HIDE_MS = 450;
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell, pillPhone;
+    private android.widget.TextView pillMode, pillBell, pillPhone, pillStatus;
     private WindowManager pillWm;
+    private WindowManager.LayoutParams pillLp;
+    private boolean pillShown, pillWant;
+    private int pillBottom;
+    private final Runnable pillReveal = () -> setPillShown(true);
+    private final Runnable pillConceal = () -> setPillShown(false);
+
+    /** 光标每动一下都调：到最顶边就准备滑出，离开顶栏一段就准备收起 */
+    private void pillOnPointer(float y) {
+        if (pill == null) return;
+        if (!pillShown) {
+            boolean atEdge = y <= 2;
+            if (atEdge && !pillWant) { pillWant = true; h.postDelayed(pillReveal, PILL_REVEAL_MS); }
+            else if (!atEdge && pillWant) { pillWant = false; h.removeCallbacks(pillReveal); }
+        } else {
+            boolean away = y > pillBottom + 60;
+            if (away) { if (!h.hasCallbacks(pillConceal)) h.postDelayed(pillConceal, PILL_HIDE_MS); }
+            else h.removeCallbacks(pillConceal);
+        }
+    }
+
+    private void setPillShown(boolean on) {
+        pillWant = false;
+        if (pill == null || pillWm == null || on == pillShown) return;
+        try {
+            if (on) {
+                updatePill();
+                pillWm.addView(pill, pillLp);
+                pill.post(() -> pillBottom = pillLp.y + pill.getHeight());
+                raisePointer();
+            } else {
+                pillWm.removeView(pill);
+            }
+            pillShown = on;
+        } catch (Exception e) {
+            Log.w(TAG, "pill " + on + " failed " + e);
+        }
+    }
 
     private void showPill(Display d) {
         try {
@@ -316,7 +354,7 @@ final class Touchpad {
             pill = new LinearLayout(wc);
             pill.setOrientation(LinearLayout.HORIZONTAL);
             android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-            bg.setColor(0xD9202630);
+            bg.setColor(0xF0202630);
             bg.setCornerRadius(16 * dp);
             pill.setBackground(bg);
             int ph = Math.round(12 * dp), pv = Math.round(5 * dp);
@@ -337,18 +375,22 @@ final class Touchpad {
             pillPhone.setPadding(ph, pv, ph, pv);
             pillPhone.setText("📱 手机");
             pillPhone.setOnClickListener(v -> svc.openMirrored(null, null));
+            pillStatus = new android.widget.TextView(wc);
+            pillStatus.setTextColor(0xFFB8C0CC);
+            pillStatus.setTextSize(13);
+            pillStatus.setPadding(ph, pv, ph, pv);
             pill.addView(pillMode);
             pill.addView(pillPhone);
             pill.addView(pillBell);
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
+            pill.addView(pillStatus);
+            pillLp = new WindowManager.LayoutParams(-2, -2,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                     PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.y = Math.round(4 * dp);
+            pillLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            pillLp.y = Math.round(4 * dp);
             pillWm = wc.getSystemService(WindowManager.class);
             updatePill();
-            pillWm.addView(pill, lp);
         } catch (Exception e) {
             Log.w(TAG, "pill failed " + e);
         }
@@ -359,6 +401,11 @@ final class Touchpad {
         pillMode.setText(gyroOn ? "🎯 陀螺仪" : "👆 触控板");
         int n = Notifs.unread();
         pillBell.setText(n > 0 ? "🔔 " + n : "🔔");
+        int bat = -1;
+        try { bat = svc.getSystemService(android.os.BatteryManager.class).getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY); }
+        catch (Exception ignored) { }
+        pillStatus.setText(new java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(new java.util.Date())
+                + (bat >= 0 ? "   🔋 " + bat + "%" : ""));
     }
 
     private View hint;
@@ -479,7 +526,18 @@ final class Touchpad {
     //  按下时不冻结光标（我要「真鼠标」手感：按下那一刻光标在哪就按在哪，按着转手机就是拖）
 
     static final float GYRO_GAIN = 2250f;      // 像素 / 弧度（2026-11-15 我要比 1500 灵敏 1.5 倍）
-    static final float GYRO_DEADZONE = 0.025f; // 弧度/秒，过滤手的微颤
+    // 滤波参数：最低截止 1.2Hz；每 1 rad/s 的速度把截止频率抬高 10Hz；速度估计本身 4Hz 低通
+    static final float F_MIN_CUTOFF = 1.2f, F_BETA = 10f, F_SPEED_CUTOFF = 4f;
+    static final float TIGHTEN = 0.04f;        // rad/s：比这慢的按比例压小（软死区）
+    private float fYaw, fPitch, fSpeed;
+    private boolean fInit;
+    private long lastPlaceMs;
+
+    private static float alpha(float cutoffHz, float dt) {
+        float tau = (float) (1.0 / (2 * Math.PI * cutoffHz));
+        return 1f / (1f + tau / dt);
+    }
+
     boolean gyroOn = true;
     private android.hardware.SensorManager sm;
     private final float[] grav = {0, 9.8f, 0};
@@ -502,11 +560,25 @@ final class Touchpad {
             float wx = ev.values[0], wy = ev.values[1], wz = ev.values[2];
             float yaw = (wx * grav[0] + wy * grav[1] + wz * grav[2]) / gn;   // 绕竖直轴
             float pitch = wx;                                                // 绕手机 X 轴
-            if (Math.abs(yaw) < GYRO_DEADZONE) yaw = 0;
-            if (Math.abs(pitch) < GYRO_DEADZONE) pitch = 0;
-            if (yaw == 0 && pitch == 0) return;
-            px = clamp(px - yaw * dt * GYRO_GAIN, 0, screenW - 1);
-            py = clamp(py - pitch * dt * GYRO_GAIN, 0, screenH - 1);
+            // 按速度自适应的低通（1€ 滤波的思路）：慢 → 截止频率低、平滑强（手抖、车晃 5~12Hz 被滤掉）；
+            // 快 → 截止频率高、几乎不滞后。速度本身也先轻滤一下，防止一个尖峰把截止频率拉高。
+            float raw = (float) Math.hypot(yaw, pitch);
+            if (!fInit) { fYaw = yaw; fPitch = pitch; fSpeed = raw; fInit = true; }
+            fSpeed += alpha(F_SPEED_CUTOFF, dt) * (raw - fSpeed);
+            float al = alpha(F_MIN_CUTOFF + F_BETA * fSpeed, dt);
+            fYaw += al * (yaw - fYaw);
+            fPitch += al * (pitch - fPitch);
+            // 极慢的那点（手的微颤、陀螺仪零漂）按比例压小，不硬切：慢慢挪也挪得动
+            float sp = (float) Math.hypot(fYaw, fPitch);
+            float k = sp < TIGHTEN ? sp / TIGHTEN : 1f;
+            float nx = clamp(px - fYaw * k * dt * GYRO_GAIN, 0, screenW - 1);
+            float ny = clamp(py - fPitch * k * dt * GYRO_GAIN, 0, screenH - 1);
+            if (Math.abs(nx - px) < 0.01f && Math.abs(ny - py) < 0.01f) return;
+            px = nx;
+            py = ny;
+            long now = SystemClock.uptimeMillis();
+            if (now - lastPlaceMs < 7) return;               // 200Hz 的传感器，画光标 ~140Hz 就够
+            lastPlaceMs = now;
             placePointer();
             if (holding && !scrolling) { hx = px; hy = py; pumpHold(); }
         }
@@ -518,7 +590,7 @@ final class Touchpad {
         if (sm == null) return;
         android.hardware.Sensor g = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE);
         android.hardware.Sensor gr = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY);
-        if (g != null) sm.registerListener(gyro, g, android.hardware.SensorManager.SENSOR_DELAY_GAME, h);
+        if (g != null) sm.registerListener(gyro, g, 5000, h);        // 200Hz：滤波和光标都更顺（不需要高采样率权限）
         if (gr != null) sm.registerListener(gyro, gr, android.hardware.SensorManager.SENSOR_DELAY_UI, h);
         Log.i(TAG, "gyro " + (g != null) + " gravity " + (gr != null));
     }
@@ -553,6 +625,7 @@ final class Touchpad {
         pointerLp.y = Math.round(py);
         if (pointer != null && pointer.isAttachedToWindow()) pointerWm.updateViewLayout(pointer, pointerLp);
         if (dock != null && recents == null) dock.onPointer(px, py);
+        if (recents == null) pillOnPointer(py);
         hover();
     }
 
@@ -749,15 +822,15 @@ final class Touchpad {
         return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
     }
 
-    // ---------------- 分区（陀螺仪模式，单手拇指） ----------------
-    //  手机竖着拿，拇指够得着的中段做三个键；上方不好够，放不常用的；最下面拇指往下一勾就是复位。
-    //  拇指要歇着就搭在中间滚轮上（按着不动什么都不发生）。
+    // ---------------- 分区（陀螺仪模式，照手机的习惯） ----------------
+    //  中间一整块 = 点（真鼠标左键）；左右边缘往里滑 = 返回；双指滑 = 滚轮（交给原来的多指手势）。
+    //  上方不好够，放不常用的「桌面 | 多任务」；最下面拇指往下一勾就是复位。
 
-    static final float Z_TOP = 0.24f, Z_BOTTOM = 0.84f, Z_LEFT = 0.40f, Z_RIGHT = 0.60f;
-    static final int Z_NONE = 0, Z_LEFT_BTN = 1, Z_WHEEL = 2, Z_RIGHT_BTN = 3, Z_RECENTER = 4, Z_HOME = 5, Z_RECENTS = 6;
-    static final float WHEEL_TICK_PX = 56f;      // 滚轮每走这么多（手机像素）震一下，像真滚轮的段落感
+    static final float Z_TOP = 0.20f, Z_BOTTOM = 0.86f, Z_EDGE = 0.07f;
+    static final int Z_NONE = 0, Z_CLICK = 1, Z_EDGE_L = 2, Z_EDGE_R = 3, Z_RECENTER = 4, Z_HOME = 5, Z_RECENTS = 6;
+    static final float EDGE_BACK_DX = 0.14f;     // 从边缘往里滑过屏宽的 14% 就算返回（松手生效，像手机）
     private int zone;
-    private float wheelTick;
+    private boolean edgeArmed;
     private ZoneView zoneView;
 
     private boolean zoneMode() { return gyroOn && hapticView != null && hapticView.getWidth() > 0; }
@@ -766,9 +839,9 @@ final class Touchpad {
         int w = hapticView.getWidth(), hh = hapticView.getHeight();
         if (y < hh * Z_TOP) return x < w / 2f ? Z_HOME : Z_RECENTS;
         if (y >= hh * Z_BOTTOM) return Z_RECENTER;
-        if (x < w * Z_LEFT) return Z_LEFT_BTN;
-        if (x >= w * Z_RIGHT) return Z_RIGHT_BTN;
-        return Z_WHEEL;
+        if (x < w * Z_EDGE) return Z_EDGE_L;
+        if (x > w * (1 - Z_EDGE)) return Z_EDGE_R;
+        return Z_CLICK;
     }
 
     /** 处理了返回 true；返回 false 交给原来的触控板手势（多指） */
@@ -789,22 +862,19 @@ final class Touchpad {
             scrollAccum = 0;
             twoMode = TWO_UNDECIDED;
             edge = EDGE_NONE;
+            edgeX0 = e.getX();
+            edgeY0 = e.getY();
             flickCandidate = false;
-            wheelTick = 0;
+            edgeArmed = false;
             if (zoneView != null) zoneView.press(zone);
             switch (zone) {
-                case Z_LEFT_BTN:
+                case Z_CLICK:
                     haptic(HapticFeedbackConstants.VIRTUAL_KEY);
                     pressLeft();
                     break;
                 case Z_RECENTER:
                     haptic(HapticFeedbackConstants.LONG_PRESS);
                     recenter();
-                    break;
-                case Z_WHEEL:
-                    wheeling = mouse();
-                    wheelVx = wheelVy = 0;
-                    lastWheelAt = now;
                     break;
                 default:
                     break;
@@ -813,9 +883,8 @@ final class Touchpad {
         }
         if (zone == Z_NONE) return false;
         if (a == MotionEvent.ACTION_POINTER_DOWN) {
-            // 第二根手指：这一下的分区动作作废，按多指手势处理
-            if (zone == Z_LEFT_BTN) releaseLeft(true, now - downTime, true);
-            if (zone == Z_WHEEL) { stopInertia(); if (holding && scrolling) endHold(); }
+            // 第二根手指：这一下的分区动作作废，按多指手势处理（双指滑 = 滚轮，双指点 = 返回，捏合 = 缩放）
+            if (zone == Z_CLICK) releaseLeft(true, now - downTime, true);
             zone = Z_NONE;
             if (zoneView != null) zoneView.press(Z_NONE);
             return false;
@@ -825,22 +894,17 @@ final class Touchpad {
             lastX = e.getX();
             lastY = e.getY();
             totalMove += Math.abs(dx) + Math.abs(dy);
-            if (zone == Z_LEFT_BTN) {
-                // 按着左键再滑手指 = 用手指拖（比转手机细），和转手机拖是一回事
+            if (zone == Z_CLICK) {
+                // 按着再滑手指 = 用手指拖（比转手机细），和按着转手机是一回事
                 px = clamp(px + dx * DRAG_GAIN, 0, screenW - 1);
                 py = clamp(py + dy * DRAG_GAIN, 0, screenH - 1);
                 placePointer();
                 if (holding && !scrolling) { hx = px; hy = py; pumpHold(); }
-            } else if (zone == Z_WHEEL) {
-                wheelTick += Math.abs(dy) + Math.abs(dx);
-                if (wheelTick >= WHEEL_TICK_PX) { wheelTick %= WHEEL_TICK_PX; haptic(HapticFeedbackConstants.CLOCK_TICK); }
-                if (mouse()) {
-                    if (!wheeling) { wheeling = true; wheelVx = wheelVy = 0; lastWheelAt = now; }
-                    wheel(dx, dy);
-                } else {
-                    if (!holding && !gestureInFlight) startInjected(px, clamp(py, 12, screenH - 12), true);
-                    if (holding && scrolling) { hy = clamp(hy + dy * SCROLL_GAIN, 6, screenH - 6); pumpHold(); }
-                }
+            } else if (zone == Z_EDGE_L || zone == Z_EDGE_R) {
+                float in = zone == Z_EDGE_L ? e.getX() - edgeX0 : edgeX0 - e.getX();
+                boolean armed = in > hapticView.getWidth() * EDGE_BACK_DX;
+                if (armed && !edgeArmed) haptic(HapticFeedbackConstants.CLOCK_TICK);   // 到位震一下，松手就返回
+                edgeArmed = armed;
             }
             return true;
         }
@@ -848,15 +912,13 @@ final class Touchpad {
             long dt = now - downTime;
             boolean tap = a == MotionEvent.ACTION_UP && totalMove < TAP_SLOP * 2 && dt < 600;
             switch (zone) {
-                case Z_LEFT_BTN:
+                case Z_CLICK:
                     releaseLeft(a == MotionEvent.ACTION_CANCEL, dt, totalMove >= TAP_SLOP);
                     break;
-                case Z_WHEEL:
-                    if (wheeling && mouse() && totalMove > 0) h.post(inertia);
-                    else if (holding && scrolling) endHold();
-                    break;
-                case Z_RIGHT_BTN:
-                    if (tap) { haptic(HapticFeedbackConstants.KEYBOARD_TAP); back(); }
+                case Z_EDGE_L:
+                case Z_EDGE_R:
+                    if (edgeArmed && a == MotionEvent.ACTION_UP) { haptic(HapticFeedbackConstants.KEYBOARD_TAP); back(); }
+                    else if (tap) { pressLeft(); releaseLeft(false, 0, false); }      // 边上轻点一下也算点
                     break;
                 case Z_HOME:
                     if (tap) { haptic(HapticFeedbackConstants.KEYBOARD_TAP); hideRecents(); goGlassesHome(); }
@@ -920,12 +982,17 @@ final class Touchpad {
         @Override protected void onDraw(Canvas c) {
             if (!gyroOn) return;
             float w = getWidth(), hh = getHeight(), g = 10 * getResources().getDisplayMetrics().density;
-            float top = hh * Z_TOP, bot = hh * Z_BOTTOM, xl = w * Z_LEFT, xr = w * Z_RIGHT;
+            float top = hh * Z_TOP, bot = hh * Z_BOTTOM, xl = w * Z_EDGE, xr = w * (1 - Z_EDGE);
             cell(c, Z_HOME, g, g, w / 2 - g / 2, top - g / 2, "桌面");
             cell(c, Z_RECENTS, w / 2 + g / 2, g, w - g, top - g / 2, "多任务");
-            cell(c, Z_LEFT_BTN, g, top + g / 2, xl - g / 2, bot - g / 2, "左键");
-            cell(c, Z_WHEEL, xl + g / 2, top + g / 2, xr - g / 2, bot - g / 2, "滚轮");
-            cell(c, Z_RIGHT_BTN, xr + g / 2, top + g / 2, w - g, bot - g / 2, "返回");
+            cell(c, Z_CLICK, xl, top + g / 2, xr, bot - g / 2, "点击 · 双指滑滚动");
+            // 左右边缘：只画一道竖线提示「从这里往里滑 = 返回」
+            float m = (top + bot) / 2, half = (bot - top) * 0.18f;
+            line.setColor(pressed == Z_EDGE_L ? 0xFF8A8A8A : 0xFF4A4A4A);
+            c.drawLine(xl / 2, m - half, xl / 2, m + half, line);
+            line.setColor(pressed == Z_EDGE_R ? 0xFF8A8A8A : 0xFF4A4A4A);
+            c.drawLine((xr + w) / 2, m - half, (xr + w) / 2, m + half, line);
+            line.setColor(0xFF4A4A4A);
             cell(c, Z_RECENTER, g, bot + g / 2, w - g, hh - g, "复位");
         }
 
