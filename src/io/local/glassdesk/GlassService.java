@@ -214,7 +214,9 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_BAR.equals(a)) {
                 moveMirrorBar(i.getIntExtra("x", 0), i.getIntExtra("y", 0));
             } else if (ACTION_MIRROR.equals(a)) {
-                openMirrored(i.getStringExtra("pkg"), null);
+                // 调试：--ez window true = 放进眼镜的 App 窗口（虚拟屏）试试，不管它在不在窗口名单里
+                if (i.getBooleanExtra("window", false) && i.getStringExtra("pkg") != null) openInWindow(i.getStringExtra("pkg"), null);
+                else openMirrored(i.getStringExtra("pkg"), null);
             } else if (ACTION_EXIT.equals(a)) {
                 exitGlassesMode();
             } else if (ACTION_RECENTS.equals(a)) {
@@ -1513,11 +1515,28 @@ public class GlassService extends AccessibilityService implements DisplayManager
     //  微信按手机主屏的 480 dpi 画界面，直接开在眼镜上会放大三倍；映射过去就是正常的手机样子。
     //  映射期间手机「直接触摸」：撤黑屏和触控板，屏幕调到最暗但亮着，右上角一个「返回眼镜」。
 
-    /** 默认映射名单：微信（在眼镜上画得太大）、抖音（在手机上直接划最顺手，眼镜上还会开透明浮层挡住 GlassDesk） */
+    /**
+     * 默认映射名单：微信（在眼镜上画得太大）、抖音（在手机上直接划最顺手，眼镜上还会开透明浮层挡住 GlassDesk）、
+     * 美团（RN 页面字号按手机主屏 480 dpi 算、排版按所在屏算，开在眼镜上字比格子大、被切掉；
+     * 2026-11-15 实测眼镜 213/160 dpi 都切字。我选了直接用手机主屏，不用虚拟屏窗口）
+     */
     static final Set<String> DEFAULT_MIRROR = new java.util.HashSet<>(java.util.Arrays.asList(
-            "com.tencent.mm", "com.ss.android.ugc.aweme"));
+            "com.tencent.mm", "com.ss.android.ugc.aweme", "com.sankuai.meituan"));
 
-    Set<String> mirrorPkgs() { return prefs().getStringSet("mirror_pkgs", DEFAULT_MIRROR); }
+    Set<String> mirrorPkgs() {
+        // 改过名单的（存了 mirror_pkgs）也补上美团一次；之后在主页里去掉就不再加回来
+        if (!prefs().getBoolean("mirror_add_meituan", false)) {
+            Set<String> cur = prefs().getStringSet("mirror_pkgs", null);
+            SharedPreferences.Editor ed = prefs().edit().putBoolean("mirror_add_meituan", true);
+            if (cur != null && !cur.contains("com.sankuai.meituan")) {
+                Set<String> n = new HashSet<>(cur);
+                n.add("com.sankuai.meituan");
+                ed.putStringSet("mirror_pkgs", n);
+            }
+            ed.apply();
+        }
+        return prefs().getStringSet("mirror_pkgs", DEFAULT_MIRROR);
+    }
 
     boolean isMirrorApp(String pkg) { return pkg != null && mirrorPkgs().contains(pkg); }
 
