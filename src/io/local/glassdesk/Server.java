@@ -164,5 +164,17 @@ final class Server {
         return callInt(ShellServer.INJECT_KEY, d, true) > 0;
     }
 
+    /**
+     * 某块屏的默认窗口模式：1 = 全屏（眼镜屏用这个，全屏 App 就没有系统标题栏），0 = 交还系统默认。
+     * @return 改之前的模式（99 = 读不到），失败 -1
+     */
+    static int setDisplayMode(int displayId, int mode) {
+        if (!alive()) return -1;
+        Parcel d = begin();
+        d.writeInt(displayId);
+        d.writeInt(mode);
+        return callInt(ShellServer.DISPLAY_MODE, d, false);
+    }
+
     static boolean ping() { return callInt(ShellServer.PING, begin(), false) == 1; }
 }

@@ -127,9 +127,17 @@ final class Shell {
     static final class StuckTask {
         int rootId, taskId;
         String pkg, component;
+        /** 窗口模式：fullscreen / freeform / …（am stack list 的 configuration 行里的 mWindowingMode） */
+        String mode;
         final Rect bounds = new Rect();
-        @Override public String toString() { return pkg + "#" + taskId + bounds.toShortString(); }
+        /** 干净的全屏：不是小窗，并且铺满 w x h（竖屏 App 加黑边时任务本身也是铺满的） */
+        boolean cleanFull(int w, int h) {
+            return !"freeform".equals(mode) && bounds.left == 0 && bounds.top == 0 && bounds.right == w && bounds.bottom == h;
+        }
+        @Override public String toString() { return pkg + "#" + taskId + " " + mode + " " + bounds.toShortString(); }
     }
+
+    private static final Pattern MODE = Pattern.compile("mWindowingMode=(\\w+)");
 
     private static final Pattern ROOT = Pattern.compile(
             "^RootTask id=(\\d+) bounds=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\] displayId=(\\d+)");
@@ -209,8 +217,7 @@ final class Shell {
         for (int attempt = 0; attempt < 2; attempt++) {
             StuckTask t = taskOn(pkg, displayId);
             if (t == null) return false;
-            Rect b = t.bounds;
-            if (b.left == 0 && b.top == 0 && b.right == w && b.bottom == h) return true;
+            if (t.cleanFull(w, h)) return true;
             if (!safe(t.component)) return false;
             Log.i(TAG, "fill " + t + " on display " + displayId);
             run("am start --display " + displayId + " --windowingMode 5 -n " + t.component);
@@ -221,7 +228,7 @@ final class Shell {
             sleep(400);
         }
         StuckTask t = taskOn(pkg, displayId);
-        return t != null && t.bounds.left == 0 && t.bounds.top == 0 && t.bounds.right == w && t.bounds.bottom == h;
+        return t != null && t.cleanFull(w, h);
     }
 
     /** 某块屏上某个包的任务（第一个） */
@@ -240,6 +247,8 @@ final class Shell {
                 disp = Integer.parseInt(m.group(6));
                 continue;
             }
+            Matcher mm = MODE.matcher(line);
+            if (cur != null && cur.mode == null && mm.find()) { cur.mode = mm.group(1); continue; }
             Matcher tm = TASK.matcher(line);
             if (tm.find() && cur != null) {
                 if (disp == displayId && pkg.equals(tm.group(2))) {

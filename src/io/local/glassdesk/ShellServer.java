@@ -23,7 +23,8 @@ import java.lang.reflect.Method;
 /**
  * GlassDesk 的 shell 小服务：GlassDesk 通过本机 adb（AdbClient）以 shell 身份启动它
  *   CLASSPATH=<GlassDesk 的 apk> app_process /system/bin io.local.glassdesk.ShellServer <GlassDesk 的 uid>
- * 它做 shell 能做、普通 App 做不到的三件事：注入鼠标/触摸事件（指定屏）、建可以开别的 App 的虚拟屏、设虚拟屏的输入法策略。
+ * 它做 shell 能做、普通 App 做不到的事：注入鼠标/触摸事件（指定屏）、建可以开别的 App 的虚拟屏、设虚拟屏的输入法策略、
+ * 设某块屏的默认窗口模式。
  *
  * 和 GlassDesk 之间用 binder：启动后把自己的 binder 交给 GlassDesk 的 ServerBridge（ContentProvider.call，
  * 只认 shell 身份交来的），GlassDesk 回一个自己的 binder；GlassDesk 进程一没（linkToDeath），这里马上退出。
@@ -35,7 +36,7 @@ public final class ShellServer extends Binder {
     static final String DESCRIPTOR = "io.local.glassdesk.IShellServer";
     static final String AUTHORITY = "io.local.glassdesk.server";
     static final int PING = 1, INJECT = 2, CREATE_DISPLAY = 3, RESIZE_DISPLAY = 4, SET_SURFACE = 5, RELEASE_DISPLAY = 6,
-            IME_POLICY = 7, INJECT_KEY = 8;
+            IME_POLICY = 7, INJECT_KEY = 8, DISPLAY_MODE = 9;
     /** INJECT 的 kind */
     static final int KIND_MOUSE = 0, KIND_TOUCH = 1;
 
@@ -193,18 +194,22 @@ public final class ShellServer extends Binder {
     }
 
     /**
-     * 把虚拟屏的默认窗口模式设成全屏：ColorOS 开着「外接屏强制桌面模式」，受信任的公开虚拟屏也被当成桌面，
-     * App 开上来是小窗，还会套用它记着的旧小窗位置（实测微信缩在右下角）。
+     * 某块屏的默认窗口模式（1 = 全屏，5 = 小窗，0 = 交还系统默认）。系统按屏记住（display_settings）。
+     * 眼镜屏设成全屏：SystemUI 只给「小窗」和「默认小窗的屏上的任务」画标题栏（CaptionWindowDecorViewModel
+     * .shouldShowWindowDecor，2026-11-15 反编译看过），全屏 App 顶上那条灰条就没了。
      */
-    private boolean setFullscreen(int displayId) {
+    /** @return 改之前的模式（0..6；读不到时 99），失败 -1 */
+    private int setDisplayMode(int displayId, int mode) {
         try {
             Object wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null);
-            wm.getClass().getMethod("setWindowingMode", int.class, int.class).invoke(wm, displayId, 1);   // 1 = FULLSCREEN
-            Log.i(TAG, "display " + displayId + " windowing mode → fullscreen");
-            return true;
+            int prev = 99;
+            try { prev = (int) wm.getClass().getMethod("getWindowingMode", int.class).invoke(wm, displayId); } catch (Throwable ignored) { }
+            wm.getClass().getMethod("setWindowingMode", int.class, int.class).invoke(wm, displayId, mode);
+            Log.i(TAG, "display " + displayId + " windowing mode " + prev + " → " + mode);
+            return prev;
         } catch (Throwable t) {
-            Log.w(TAG, "set windowing mode failed " + t + (t.getCause() != null ? " / " + t.getCause() : ""));
-            return false;
+            Log.w(TAG, "display mode failed " + t + (t.getCause() != null ? " / " + t.getCause() : ""));
+            return -1;
         }
     }
 
@@ -248,7 +253,9 @@ public final class ShellServer extends Binder {
                 Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
                 int id = createDisplay(name, w, h, dpi, s);
                 if (id >= 0) {
-                    setFullscreen(id);
+                    // ColorOS 开着「外接屏强制桌面模式」，受信任的公开虚拟屏也被当成桌面：App 开上来是小窗，
+                    // 还会套用它记着的旧小窗位置（实测微信缩在右下角）→ 设成全屏
+                    setDisplayMode(id, 1);
                     setImePolicy(id, 0);                         // 0 = DISPLAY_IME_POLICY_LOCAL：键盘画在这块屏上
                 }
                 reply.writeNoException();
@@ -284,6 +291,13 @@ public final class ShellServer extends Binder {
                 int display = data.readInt(), key = data.readInt();
                 boolean ok = injectKey(display, key);
                 if (reply != null) { reply.writeNoException(); reply.writeInt(ok ? 1 : 0); }
+                return true;
+            }
+            case DISPLAY_MODE: {
+                int id = data.readInt(), mode = data.readInt();
+                int prev = setDisplayMode(id, mode);
+                reply.writeNoException();
+                reply.writeInt(prev);
                 return true;
             }
             case IME_POLICY: {

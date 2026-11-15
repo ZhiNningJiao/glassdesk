@@ -303,11 +303,13 @@ final class Touchpad {
     }
 
     // ---------------- 眼镜顶栏：平时藏着，光标碰到最顶边才滑出来（和底部任务栏一样） ----------------
-    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量]，用光标点
+    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量] [✕ 关闭 某 App]，用光标点
+    //  眼镜屏默认全屏后全屏 App 没有系统标题栏了，关 App 的 ✕ 挪到这里（只在最上层是普通 App 时出现）
 
     static final long PILL_REVEAL_MS = 120, PILL_HIDE_MS = 450;
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell, pillPhone, pillStatus;
+    private android.widget.TextView pillMode, pillBell, pillPhone, pillStatus, pillClose;
+    private String pillClosePkg;
     private WindowManager pillWm;
     private WindowManager.LayoutParams pillLp;
     private boolean pillShown, pillWant;
@@ -379,10 +381,20 @@ final class Touchpad {
             pillStatus.setTextColor(0xFFB8C0CC);
             pillStatus.setTextSize(13);
             pillStatus.setPadding(ph, pv, ph, pv);
+            pillClose = new android.widget.TextView(wc);
+            pillClose.setTextColor(0xFFFF8A80);
+            pillClose.setTextSize(13);
+            pillClose.setPadding(ph, pv, ph, pv);
+            pillClose.setOnClickListener(v -> {
+                String p = pillClosePkg;
+                setPillShown(false);
+                if (p != null) { svc.closeOnGlasses(p); showHint("已关闭 " + appLabel(p)); }
+            });
             pill.addView(pillMode);
             pill.addView(pillPhone);
             pill.addView(pillBell);
             pill.addView(pillStatus);
+            pill.addView(pillClose);
             pillLp = new WindowManager.LayoutParams(-2, -2,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -406,6 +418,18 @@ final class Touchpad {
         catch (Exception ignored) { }
         pillStatus.setText(new java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(new java.util.Date())
                 + (bat >= 0 ? "   🔋 " + bat + "%" : ""));
+        pillClosePkg = svc.closablePkg();
+        pillClose.setVisibility(pillClosePkg == null ? View.GONE : View.VISIBLE);
+        if (pillClosePkg != null) pillClose.setText("✕ 关闭 " + appLabel(pillClosePkg));
+    }
+
+    private String appLabel(String pkg) {
+        try {
+            android.content.pm.PackageManager pm = svc.getPackageManager();
+            return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+        } catch (Exception e) {
+            return pkg;
+        }
     }
 
     private View hint;

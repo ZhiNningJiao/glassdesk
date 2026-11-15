@@ -95,6 +95,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
     static final String ACTION_ADBCHECK = "io.local.glassdesk.ADBCHECK";
     /** 映射通知里的「结束映射」 */
     static final String ACTION_MIRROR_STOP = "io.local.glassdesk.MIRROR_STOP";
+    /** 调试/撤销：眼镜屏默认窗口模式 --ei mode 1（全屏，没标题栏）/ 0（交还系统默认，标题栏回来） */
+    static final String ACTION_DISPMODE = "io.local.glassdesk.DISPMODE";
     static final String CHANNEL = "glasses";
     static final int NOTIF_MODE = 1, NOTIF_STUCK = 2, NOTIF_A11Y_OFF = 5;
 
@@ -120,6 +122,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private final Set<String> atRisk = new java.util.LinkedHashSet<>();
     /** 这次插入期间在眼镜上出现过的 App：拔出后增强模式只修它们，不碰你自己在手机上开的小窗 */
     private final Set<String> glassesPkgs = new java.util.LinkedHashSet<>();
+    /**
+     * 这次插入，眼镜屏的默认窗口模式已经由小服务设成全屏：全屏 App 不再有系统画的灰色标题栏
+     * （←、—、□、✕ 那条），判断「干净全屏」改用 shell 看任务本身，不再看标题栏宽度。
+     */
+    private volatile boolean glassesFs;
+    /** 查任务的 shell 调用排队在这一个后台线程上 */
+    private final java.util.concurrent.ExecutorService fsExec = java.util.concurrent.Executors.newSingleThreadExecutor();
 
     private final Runnable snapshotTask = this::snapshot;
     private final Runnable riskCheck = this::updateRisk;
@@ -175,6 +184,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
                     ir.close();
                     logEvent("servertest up=" + up + " (" + (t1 - t0) + "ms) ping=" + ping + " display=" + id + " released=" + rel);
                 }, "glassdesk-servertest").start();
+            } else if (ACTION_DISPMODE.equals(a)) {
+                int g = glassesId, m = i.getIntExtra("mode", 1);
+                if (g != -1 && m == 1) { glassesFs = false; fsExec.execute(GlassService.this::applyGlassesFs); }
+                else if (g != -1) fsExec.execute(() -> {
+                    boolean ok = Server.setDisplayMode(g, m) >= 0;
+                    h.post(() -> { if (ok && g == glassesId) glassesFs = false; logEvent("眼镜屏默认窗口模式 → " + m + (ok ? "" : " 失败")); });
+                });
             } else if (ACTION_HOMESYNC.equals(a)) {
                 if (folders != null) folders.syncLayoutNow();
             } else if (ACTION_FORGET.equals(a)) {
@@ -268,6 +284,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
      *  - 没在跑的 App 新开，系统记着它在眼镜上是全屏，直接就是干净全屏，不用点；
      *  - 手机上已经在跑的 App 挪过去照旧是「全屏 + 旧尺寸」，还是要点两下最大化。带 --windowingMode 5
      *    只偶尔（美团那次）变成小窗省一下，大多数时候系统不理；变成小窗时 fitOnDisplay 把出界/占满的拉回来。
+     *  - 眼镜屏已经默认全屏（glassesFs）时不带 --windowingMode：新开的直接干净全屏，挪过来的由小服务清尺寸。
      * 增强模式不能用、或 shell 开失败，就用普通的 startActivity。
      */
     void launchOnGlasses(android.content.ComponentName cn) {
@@ -277,7 +294,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (!Shell.ready() || !Shell.safe(comp)) { launchDirect(cn, g); return; }
         Rect full = fullRect();
         new Thread(() -> {
-            String out = Shell.run("am start --display " + g + " --windowingMode 5 -f 0x10200000"
+            String out = Shell.run("am start --display " + g + (glassesFs ? "" : " --windowingMode 5") + " -f 0x10200000"
                     + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp);
             boolean ok = out != null && !out.matches("(?s).*(Error|Exception).*");
             Log.i(TAG, "眼镜上打开 " + comp + (ok ? "（shell）" : "：shell 失败，改用 startActivity " + out));
@@ -305,6 +322,26 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     /** 从多任务里划掉：不再恢复（关不掉别人的进程，只是从列表里拿掉） */
+    /** 顶栏「✕」要关的 App：眼镜最上层的用户 App（GlassDesk 桌面之类返回 null）。关 App 要增强模式 */
+    String closablePkg() {
+        if (glassesId == -1 || !Shell.ready()) return null;
+        String pkg = topAppPkg();
+        return pkg != null && isUserApp(pkg) ? pkg : null;
+    }
+
+    /** 顶栏的 ✕：关掉眼镜上的这个 App（和以前标题栏的 ✕ 一样，从多任务里移除），下次插眼镜也不再恢复它 */
+    void closeOnGlasses(String pkg) {
+        int g = glassesId;
+        if (g == -1 || pkg == null) return;
+        forgetApp(pkg);
+        atRisk.remove(pkg);
+        fsExec.execute(() -> {
+            Shell.StuckTask t = Shell.taskOn(pkg, g);
+            if (t != null) Shell.run("am stack remove " + t.rootId);
+            h.post(() -> logEvent("关掉眼镜上的 " + pkg + (t == null ? "（没找到任务）" : "")));
+        });
+    }
+
     void forgetApp(String pkg) {
         java.util.List<JSONObject> s = loadSession();
         int i = indexOf(s, pkg);
@@ -368,6 +405,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_HOMESYNC);
         f.addAction(ACTION_SERVERTEST);
         f.addAction(ACTION_INJECT);
+        f.addAction(ACTION_DISPMODE);
         f.addAction("io.local.glassdesk.DEBUG_DRAG");
         registerReceiver(rxDebug, f, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED);
         getSystemService(android.app.NotificationManager.class).createNotificationChannel(
@@ -460,6 +498,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             return;
         }
         glassesId = id;
+        glassesFs = false;
         fsInFlight.clear();
         fsDone.clear();
         KeyguardManager km = getSystemService(KeyguardManager.class);
@@ -520,6 +559,11 @@ public class GlassService extends AccessibilityService implements DisplayManager
             prefs().edit().putString("entered", "").apply();     // 插着眼镜就当新插入：重新黑屏、恢复窗口
             if (glassesId != -1) enterGlassesMode(glassesId); else scan();
         } else {
+            if (glassesId != -1 && glassesFs) {                 // 眼镜屏的默认窗口模式交还系统（标题栏回来）
+                int g = glassesId;
+                glassesFs = false;
+                fsExec.execute(() -> Server.setDisplayMode(g, 0));
+            }
             closeAppWindow();
             stopMirrorAll();
             hideBlackout();
@@ -609,16 +653,42 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     private volatile boolean serverStarting;
 
+    /**
+     * 眼镜屏的默认窗口模式设成全屏（要小服务）。SystemUI 只给「小窗」和「默认是小窗的屏上的任务」画标题栏
+     * （CaptionWindowDecorViewModel.shouldShowWindowDecor，2026-11-15 反编译看过），所以全屏 App 顶上那条
+     * 灰条就没了，小窗照旧有。电量、时间、关 App 都在 GlassDesk 自己的顶栏里（光标碰顶边出来）。
+     * 系统按屏记住这个设置；关掉眼镜模式时交还系统默认。在 fsExec 上跑。
+     */
+    private void applyGlassesFs() {
+        int g = glassesId;
+        if (g == -1 || exited() || glassesFs) return;
+        int prev = Server.setDisplayMode(g, 1);
+        boolean ok = prev >= 0;
+        h.post(() -> {
+            if (g != glassesId) return;
+            glassesFs = ok;
+            logEvent(ok ? "眼镜屏默认全屏（之前是 " + prev + "）" : "眼镜屏默认全屏没设上，灰色标题栏还在");
+            if (!ok) return;
+            // 之前不是全屏（第一次，或系统没记住）：已经开着的全屏 App 还留着标题栏（SystemUI 只在任务打开、
+            // 或窗口模式真的变了时才重新判断要不要画）→ 全部重新确认，ensureFullscreen 会点两下最大化把它去掉
+            if (prev != 1) fsDone.clear();
+            checkGlassesWindows();
+        });
+    }
+
     void ensureServerLater(long delayMs) {
         if (!Shell.trusted()) return;
         h.postDelayed(() -> {
-            if (serverStarting || Server.alive() || glassesId == -1) return;
+            if (glassesId == -1) return;
+            if (Server.alive()) { if (!glassesFs) fsExec.execute(this::applyGlassesFs); return; }
+            if (serverStarting) return;
             serverStarting = true;
             new Thread(() -> {
                 try {
                     Shell.waitAdb(15_000);
                     boolean ok = Server.ensure(GlassService.this, 6_000);
                     h.post(() -> logEvent(ok ? "shell 小服务已就绪（真鼠标、虚拟屏可用）" : "shell 小服务没拉起来，触控板用手势模拟"));
+                    if (ok) fsExec.execute(this::applyGlassesFs);
                 } finally {
                     serverStarting = false;
                 }
@@ -767,6 +837,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (id != glassesId) return;
         h.removeCallbacks(snapshotTask);   // 拔出过程中窗口被挪走，不能把「空」记成上次
         glassesId = -1;
+        glassesFs = false;
         recordBatterySession();
         pendingUnlock = false;
         restoring = false;
@@ -935,9 +1006,22 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (t != AccessibilityEvent.TYPE_WINDOWS_CHANGED && t != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
         if (e.getDisplayId() != glassesId && t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
 
+        if (!checkGlassesWindows()) return;
+        if (!restoring) {
+            h.removeCallbacks(snapshotTask);
+            h.postDelayed(snapshotTask, 1500);
+        }
+        h.removeCallbacks(riskCheck);
+        h.postDelayed(riskCheck, 2500);
+    }
+
+    /**
+     * 眼镜上看得见、还没确认是干净全屏的 App 窗口，逐个去处理（ensureFullscreen）。屏没了返回 false。
+     * 无障碍只报看得见的窗口：被盖住的这次处理不了，等它重新露出来时还会走到这里。
+     */
+    private boolean checkGlassesWindows() {
         List<AccessibilityWindowInfo> wins = glassesWindows();
-        if (wins == null) return;
-        // 无障碍只报看得见的窗口：被盖住的这次处理不了，等它重新露出来时还会走到这里
+        if (wins == null) return false;
         for (AccessibilityWindowInfo w : wins) {
             int wid = w.getId();
             if (fsInFlight.contains(wid) || isDone(w)) continue;
@@ -949,12 +1033,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             Log.d(TAG, "new window " + pkg + " win=" + wid);
             h.postDelayed(() -> ensureFullscreen(wid, pkg, 0, 0), 700);
         }
-        if (!restoring) {
-            h.removeCallbacks(snapshotTask);
-            h.postDelayed(snapshotTask, 1500);
-        }
-        h.removeCallbacks(riskCheck);
-        h.postDelayed(riskCheck, 2500);
+        return true;
     }
 
     private List<AccessibilityWindowInfo> glassesWindows() {
@@ -1057,54 +1136,111 @@ public class GlassService extends AccessibilityService implements DisplayManager
      */
     private void ensureFullscreen(int windowId, String pkg, int clicks, int attempt) {
         if (glassesId == -1 || exited()) { fsInFlight.remove(windowId); return; }
-        AccessibilityWindowInfo app = windowById(windowId);
-        if (app == null) {                                         // 被盖住或关掉了：露出来时再处理
+        if (windowById(windowId) == null) {                         // 被盖住或关掉了：露出来时再处理
             fsInFlight.remove(windowId);
             finishPkg(pkg);
             return;
         }
+        if (Shell.ready() && !pkg.equals(getPackageName())) {       // 增强模式：先用 am stack list 看任务本身
+            int g = glassesId;
+            fsExec.execute(() -> {
+                Shell.StuckTask t = Shell.taskOn(pkg, g);
+                h.post(() -> { if (g == glassesId) fullscreenStep(windowId, pkg, clicks, attempt, t, true); });
+            });
+            return;
+        }
+        fullscreenStep(windowId, pkg, clicks, attempt, null, false);
+    }
+
+    /**
+     * ensureFullscreen 的一步。haveShell = 查过 am stack list（t 是查到的任务，可能为 null）。
+     * 判断：
+     *  - 查过 shell：任务不是小窗、铺满眼镜屏，并且（眼镜屏默认全屏时）没有残留的标题栏；
+     *  - 没查：眼镜屏默认全屏时没有标题栏就算好；否则标题栏横跨整屏才算好（老办法）。
+     * 动作只用系统自己的路：点标题栏的最大化（SystemUI 自己做，画面跟着对），或者 am start 改成小窗。
+     * （2026-11-15 试过让小服务直接发 WindowContainerTransaction 改全屏：窗口管理里是全屏了，
+     *   但 ColorOS 的过渡动画没接住，画面停在原来小窗的位置——不要这么做。）
+     */
+    private void fullscreenStep(int windowId, String pkg, int clicks, int attempt, Shell.StuckTask t, boolean haveShell) {
+        if (glassesId == -1 || exited()) { fsInFlight.remove(windowId); return; }
+        AccessibilityWindowInfo app = windowById(windowId);
+        if (app == null) { fsInFlight.remove(windowId); finishPkg(pkg); return; }
         Rect wb = new Rect();
         app.getBoundsInScreen(wb);
+        Rect full = fullRect();
         Caption c = captionFor(wb);
+        // 有 shell 时核对标题栏是不是这个任务自己的（别把盖在上面的小窗的标题栏算到它头上）：
+        // 小窗的标题栏和任务一样宽；全屏任务残留的标题栏横跨整屏
+        if (c != null && haveShell && t != null) {
+            boolean own = "freeform".equals(t.mode)
+                    ? Math.abs(c.bounds.left - t.bounds.left) <= 4 && Math.abs(c.bounds.right - t.bounds.right) <= 4
+                    : c.spansDisplay(full);
+            if (!own) c = null;
+        }
         Log.d(TAG, "fs? " + pkg + " win=" + windowId + " " + wb.toShortString() + " caption="
-                + (c == null ? "null" : c.bounds.toShortString()) + " top=" + topAppPkg() + " clicks=" + clicks + " try=" + attempt);
-        if (c != null && c.spansDisplay(fullRect())) {
-            if (clicks > 0) { lastEvent = "已全屏 " + pkg + "（点了 " + clicks + " 次）"; logEvent(lastEvent); }
-            fsDone.put(windowId, wb);
-            fsInFlight.remove(windowId);
-            atRisk.remove(pkg);
-            finishPkg(pkg);
-            // 映射类 App（微信、抖音）被别的路径开到了眼镜上：现在是干净全屏，挪回手机不会卡尺寸 → 挪回去并映射
-            if (isMirrorApp(pkg) && !restoring && !directTouch) {
-                lastEvent = pkg + " 开到了眼镜上，挪回手机并映射";
-                logEvent(lastEvent);
-                h.postDelayed(() -> openMirrored(pkg, null), 200);
-            }
+                + (c == null ? "null" : c.bounds.toShortString()) + (haveShell ? " task=" + t : "")
+                + " top=" + topAppPkg() + " clicks=" + clicks + " try=" + attempt);
+        boolean clean;
+        if (haveShell && t != null) clean = t.cleanFull(full.width(), full.height()) && !(glassesFs && c != null);
+        else clean = glassesFs ? c == null : c != null && c.spansDisplay(full);
+        //（眼镜屏默认全屏、又没有 shell 时分不出「全屏 + 旧尺寸」，只能当它好了，拔出后的修复会兜底）
+        if (clean) {
+            markFullscreen(windowId, pkg, wb, clicks);
             return;
         }
-        if (c == null || !isTopApp(pkg)) {
-            if (attempt < 8) {
-                h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks, attempt + 1), 500);
-            } else {
-                Log.w(TAG, pkg + (c == null ? " 没找到标题栏 " : " 一直不在最上层（最上层是 " + topAppPkg() + "）")
-                        + wb.toShortString());
-                fsInFlight.remove(windowId);
-                finishPkg(pkg);
-            }
-            return;
-        }
-        if (clicks >= 3) {
-            lastEvent = pkg + " 点了 3 次还不是全屏";
-            Log.w(TAG, lastEvent);
+        if (clicks >= 4) {
+            lastEvent = pkg + " 处理了 4 次还不是干净全屏" + (t != null ? "：" + t : "");
+            logEvent(lastEvent);
+            atRisk.add(pkg);
             fsDone.put(windowId, wb);
             fsInFlight.remove(windowId);
             finishPkg(pkg);
             return;
         }
-        boolean ok = tapGlasses(c.button.centerX(), c.button.centerY());
-        Log.i(TAG, "全屏 " + pkg + " 第 " + (clicks + 1) + " 次 window=" + wb.toShortString()
-                + " caption=" + c.bounds.toShortString() + (ok ? "" : " 注入失败"));
-        h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks + 1, 0), 1200);
+        if (c != null && isTopApp(pkg)) {
+            boolean ok = tapGlasses(c.button.centerX(), c.button.centerY());
+            Log.i(TAG, "全屏 " + pkg + " 第 " + (clicks + 1) + " 次 window=" + wb.toShortString()
+                    + " caption=" + c.bounds.toShortString() + (ok ? "" : " 注入失败"));
+            h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks + 1, 0), 1200);
+            return;
+        }
+        // 没有标题栏可点：小窗的标题栏跑到屏外了 → 拉回屏里；眼镜屏默认全屏时「全屏 + 旧尺寸」本来就没有标题栏
+        // → am start 先改成小窗，标题栏出来再点最大化。等两轮，标题栏可能只是还没画出来。
+        if (c == null && haveShell && t != null && attempt >= 2) {
+            int g = glassesId, w = full.width(), hh = full.height();
+            boolean ff = "freeform".equals(t.mode);
+            String comp = t.component;
+            fsExec.execute(() -> {
+                if (ff) Shell.fitOnDisplay(pkg, g, w, hh);
+                else if (Shell.safe(comp)) Shell.run("am start --display " + g + " --windowingMode 5 -n " + comp);
+            });
+            Log.i(TAG, "全屏 " + pkg + " 没有标题栏可点 → " + (ff ? "小窗拉回屏里" : "先改成小窗") + " " + t);
+            h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks + 1, 0), 1000);
+            return;
+        }
+        if (attempt < 8) {
+            h.postDelayed(() -> ensureFullscreen(windowId, pkg, clicks, attempt + 1), 500);
+        } else {
+            Log.w(TAG, pkg + (c == null ? " 没找到标题栏 " : " 一直不在最上层（最上层是 " + topAppPkg() + "）")
+                    + wb.toShortString());
+            fsInFlight.remove(windowId);
+            finishPkg(pkg);
+        }
+    }
+
+    /** 确认是干净全屏了：记下来，这个窗口尺寸不变就不再处理 */
+    private void markFullscreen(int windowId, String pkg, Rect wb, int fixes) {
+        if (fixes > 0) { lastEvent = "已全屏 " + pkg + "（处理了 " + fixes + " 次）"; logEvent(lastEvent); }
+        fsDone.put(windowId, wb);
+        fsInFlight.remove(windowId);
+        atRisk.remove(pkg);
+        finishPkg(pkg);
+        // 映射类 App（微信、抖音）被别的路径开到了眼镜上：现在是干净全屏，挪回手机不会卡尺寸 → 挪回去并映射
+        if (isMirrorApp(pkg) && !restoring && !directTouch) {
+            lastEvent = pkg + " 开到了眼镜上，挪回手机并映射";
+            logEvent(lastEvent);
+            h.postDelayed(() -> openMirrored(pkg, null), 200);
+        }
     }
 
     /** 记下眼镜上哪些 App 不是干净全屏（拔出时会卡）。看不见的窗口无障碍不报，保留上次的判断。 */
@@ -1120,7 +1256,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             Rect wb = new Rect();
             w.getBoundsInScreen(wb);
             Caption c = captionFor(wb);
-            if (c != null && !c.spansDisplay(full)) risky.add(pkg);
+            if (c != null && (glassesFs || !c.spansDisplay(full))) risky.add(pkg);   // 默认全屏的屏上有标题栏 = 小窗
         }
         atRisk.removeIf(p -> visible.contains(p) && !risky.contains(p));
         atRisk.addAll(risky);
