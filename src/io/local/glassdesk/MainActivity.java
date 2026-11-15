@@ -82,7 +82,7 @@ public class MainActivity extends Activity {
         } else if (!overlayOk()) {
             wizardStep = STEP_OVERLAY;
             startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
-        } else if (!a11yOk()) {
+        } else if (!a11yOk() || GlassService.instance == null) {      // 没开，或者开着但服务停了（崩了要关掉再打开）
             wizardStep = STEP_A11Y;
             // 自己的无障碍服务可以直接打开它那一页（别人的不行）；不认就退回无障碍总列表
             Intent i = new Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
@@ -234,9 +234,11 @@ public class MainActivity extends Activity {
         if (!notifOk()) missing.add("通知");
         if (!overlayOk()) missing.add("悬浮窗");
         if (!a11yOk()) missing.add("无障碍");
-        setupBtn.setText(missing.isEmpty() ? "✅ 权限都已就绪"
+        boolean dead = missing.isEmpty() && GlassService.instance == null;   // 无障碍开着，服务却没在跑
+        setupBtn.setText(dead ? "⚠️ GlassDesk 服务停了（多半是出错崩了）：点这里，把 GlassDesk 关掉再打开"
+                : missing.isEmpty() ? "✅ 权限都已就绪"
                 : "一键设置：还差 " + String.join("、", missing) + "（每页拨一个开关、按返回，自动跳下一项）");
-        setupBtn.setEnabled(!missing.isEmpty());
+        setupBtn.setEnabled(!missing.isEmpty() || dead);
         modeBtn.setText(ModeTile.modeOn(this) ? "眼镜模式：开（点这里关闭，手机马上恢复原样）" : "眼镜模式：关（点这里打开）");
         shellBtn.setText("增强模式：" + Shell.status());
         shellBtn.setEnabled(true);
@@ -245,7 +247,8 @@ public class MainActivity extends Activity {
         mirrorBtn.setText("映射到眼镜的 App：" + (mm.length() == 0 ? "无" : mm) + "（点此修改）");
         GlassService s = GlassService.instance;
         StringBuilder sb = new StringBuilder("GlassDesk\n\n");
-        sb.append("无障碍服务：").append(s != null ? "✅ 运行中" : a11yOk() ? "⏳ 已开启，等系统连上" : "❌ 未开启").append('\n');
+        sb.append("无障碍服务：").append(s != null ? "✅ 运行中"
+                : a11yOk() ? "⚠️ 开关开着但服务没在跑（刚打开就等几秒；一直这样是崩了，去无障碍里关掉再打开）" : "❌ 未开启").append('\n');
         sb.append("悬浮窗权限：").append(overlayOk() ? "✅" : "❌").append('\n');
         sb.append("通知权限：").append(notifOk() ? "✅" : "❌").append('\n');
         if (s != null) {

@@ -349,8 +349,45 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (i >= 0) { s.remove(i); saveSession(s); }
     }
 
+    /**
+     * 兜底：无障碍服务一崩，安卓把它记成「已崩溃」，不会再自动拉起（只能去无障碍里关了再开，或者重装），
+     * 眼镜就没人管了：没黑屏、没触控板、回不到眼镜桌面（2026-11-15 插眼镜时一个空指针就是这样）。
+     * 所以主线程上的异常在这里接住、记进事件日志、接着跑；后台线程出错只记下、不让它带走整个进程。
+     */
+    private static boolean crashGuard;
+
+    private static void installCrashGuard() {
+        if (crashGuard) return;
+        crashGuard = true;
+        Thread main = Looper.getMainLooper().getThread();
+        Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((th, e) -> {
+            if (th == main && prev != null) { prev.uncaughtException(th, e); return; }
+            reportCaught(th.getName(), e);
+        });
+        new Handler(Looper.getMainLooper()).post(() -> {
+            while (true) {
+                try {
+                    Looper.loop();
+                } catch (Throwable e) {
+                    reportCaught("main", e);
+                }
+            }
+        });
+    }
+
+    private static void reportCaught(String where, Throwable e) {
+        Log.e(TAG, "出错了但没退出（" + where + "）", e);
+        GlassService s = instance;
+        if (s == null) return;
+        StackTraceElement at = e.getStackTrace().length > 0 ? e.getStackTrace()[0] : null;
+        try { s.logEvent("出错了但没退出：" + e + (at != null ? " @ " + at.getFileName() + ":" + at.getLineNumber() : "")); }
+        catch (Throwable ignored) { }
+    }
+
     @Override protected void onServiceConnected() {
         instance = this;
+        installCrashGuard();
         getSystemService(android.app.NotificationManager.class).cancel(NOTIF_A11Y_OFF);
         Shell.init(this);
         // 增强模式能用就接管「点按圆点」：平时关，映射时开。每次连上都归位成关
@@ -1267,13 +1304,15 @@ public class GlassService extends AccessibilityService implements DisplayManager
     private String topAppPkg() {
         List<AccessibilityWindowInfo> wins = glassesWindows();
         if (wins == null) return null;
+        // 每个窗口只取一次包名：窗口随时会消失，第二次取可能就是 null（2026-11-15 插眼镜时在这里崩过一次）
         AccessibilityWindowInfo top = null;
+        String topPkg = null;
         for (AccessibilityWindowInfo w : wins) {
-            if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || pkgOf(w) == null) continue;
-            if (pkgOf(w).startsWith("com.android.systemui")) continue;
-            if (top == null || w.getLayer() > top.getLayer()) top = w;
+            String p = pkgOf(w);
+            if (p == null || p.startsWith("com.android.systemui")) continue;
+            if (top == null || w.getLayer() > top.getLayer()) { top = w; topPkg = p; }
         }
-        return top == null ? null : pkgOf(top);
+        return topPkg;
     }
 
     private boolean isTopApp(String pkg) { return pkg.equals(topAppPkg()); }
