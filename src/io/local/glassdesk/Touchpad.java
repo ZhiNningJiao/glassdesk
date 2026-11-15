@@ -303,13 +303,15 @@ final class Touchpad {
     }
 
     // ---------------- 眼镜顶栏：平时藏着，光标碰到最顶边才滑出来（和底部任务栏一样） ----------------
-    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量] [✕ 关闭 某 App]，用光标点
-    //  眼镜屏默认全屏后全屏 App 没有系统标题栏了，关 App 的 ✕ 挪到这里（只在最上层是普通 App 时出现）
+    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量] | 某 App [📲 入映射] [✕ 关闭]，用光标点
+    //  后面三个只在眼镜最上层是普通 App 时出现：
+    //   - 入映射：看着不对劲（字被切掉之类）就点，加进映射名单、马上改到手机主屏上跑；
+    //   - 关闭：眼镜屏默认全屏后全屏 App 没有系统标题栏了，关 App 的 ✕ 挪到这里（要增强模式）。
 
     static final long PILL_REVEAL_MS = 120, PILL_HIDE_MS = 450;
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell, pillPhone, pillStatus, pillClose;
-    private String pillClosePkg;
+    private android.widget.TextView pillMode, pillBell, pillPhone, pillStatus, pillApp, pillMirror, pillClose;
+    private String pillAppPkg;
     private WindowManager pillWm;
     private WindowManager.LayoutParams pillLp;
     private boolean pillShown, pillWant;
@@ -381,19 +383,36 @@ final class Touchpad {
             pillStatus.setTextColor(0xFFB8C0CC);
             pillStatus.setTextSize(13);
             pillStatus.setPadding(ph, pv, ph, pv);
+            pillApp = new android.widget.TextView(wc);
+            pillApp.setTextColor(0xFF8A93A3);
+            pillApp.setTextSize(13);
+            pillApp.setPadding(ph, pv, 0, pv);
+            pillMirror = new android.widget.TextView(wc);
+            pillMirror.setTextColor(0xFF8AB4F8);
+            pillMirror.setTextSize(13);
+            pillMirror.setPadding(ph, pv, ph, pv);
+            pillMirror.setText("📲 入映射");
+            pillMirror.setOnClickListener(v -> {
+                String p = pillAppPkg;
+                setPillShown(false);
+                if (p != null) { showHint(svc.appLabel(p) + " 以后都在手机上跑、映射过来"); svc.addToMirror(p); }
+            });
             pillClose = new android.widget.TextView(wc);
             pillClose.setTextColor(0xFFFF8A80);
             pillClose.setTextSize(13);
             pillClose.setPadding(ph, pv, ph, pv);
+            pillClose.setText("✕ 关闭");
             pillClose.setOnClickListener(v -> {
-                String p = pillClosePkg;
+                String p = pillAppPkg;
                 setPillShown(false);
-                if (p != null) { svc.closeOnGlasses(p); showHint("已关闭 " + appLabel(p)); }
+                if (p != null) { svc.closeOnGlasses(p); showHint("已关闭 " + svc.appLabel(p)); }
             });
             pill.addView(pillMode);
             pill.addView(pillPhone);
             pill.addView(pillBell);
             pill.addView(pillStatus);
+            pill.addView(pillApp);
+            pill.addView(pillMirror);
             pill.addView(pillClose);
             pillLp = new WindowManager.LayoutParams(-2, -2,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -418,18 +437,12 @@ final class Touchpad {
         catch (Exception ignored) { }
         pillStatus.setText(new java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(new java.util.Date())
                 + (bat >= 0 ? "   🔋 " + bat + "%" : ""));
-        pillClosePkg = svc.closablePkg();
-        pillClose.setVisibility(pillClosePkg == null ? View.GONE : View.VISIBLE);
-        if (pillClosePkg != null) pillClose.setText("✕ 关闭 " + appLabel(pillClosePkg));
-    }
-
-    private String appLabel(String pkg) {
-        try {
-            android.content.pm.PackageManager pm = svc.getPackageManager();
-            return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
-        } catch (Exception e) {
-            return pkg;
-        }
+        pillAppPkg = svc.topUserAppOnGlasses();
+        boolean app = pillAppPkg != null;
+        pillApp.setVisibility(app ? View.VISIBLE : View.GONE);
+        pillMirror.setVisibility(app ? View.VISIBLE : View.GONE);
+        pillClose.setVisibility(app && svc.closablePkg() != null ? View.VISIBLE : View.GONE);
+        if (app) pillApp.setText("│  " + svc.appLabel(pillAppPkg));
     }
 
     private View hint;

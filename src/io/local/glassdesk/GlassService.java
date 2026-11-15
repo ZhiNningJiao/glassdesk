@@ -325,11 +325,48 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     /** 从多任务里划掉：不再恢复（关不掉别人的进程，只是从列表里拿掉） */
-    /** 顶栏「✕」要关的 App：眼镜最上层的用户 App（GlassDesk 桌面之类返回 null）。关 App 要增强模式 */
-    String closablePkg() {
-        if (glassesId == -1 || !Shell.ready()) return null;
+    /** 眼镜最上层的用户 App（GlassDesk 桌面之类返回 null）：顶栏的「入映射」「✕ 关闭」对它 */
+    String topUserAppOnGlasses() {
         String pkg = topAppPkg();
         return pkg != null && isUserApp(pkg) ? pkg : null;
+    }
+
+    /** 顶栏「✕」要关的 App；关 App 要增强模式 */
+    String closablePkg() { return Shell.ready() ? topUserAppOnGlasses() : null; }
+
+    /**
+     * 顶栏「📲 入映射」：在眼镜上看着不对劲（比如字被切掉）的 App，加进映射名单，马上改到手机主屏上跑、
+     * 画面映射到眼镜；以后从眼镜打开它也都走映射。加错了：映射时点手机上的 👓 悬浮球 →「回眼镜跑」。
+     */
+    void addToMirror(String pkg) {
+        if (pkg == null || glassesId == -1) return;
+        Set<String> n = new HashSet<>(mirrorPkgs());
+        n.add(pkg);
+        prefs().edit().putStringSet("mirror_pkgs", n).apply();
+        forgetApp(pkg);                                  // 映射的 App 不在眼镜上恢复
+        atRisk.remove(pkg);
+        logEvent("加入映射名单：" + pkg);
+        openMirrored(pkg, null);
+    }
+
+    String appLabel(String pkg) {
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+        } catch (Exception e) {
+            return pkg;
+        }
+    }
+
+    /** 悬浮球「回眼镜跑」：从映射名单拿掉，回到眼镜上直接开它 */
+    void removeFromMirror(String pkg) {
+        if (pkg == null) return;
+        Set<String> n = new HashSet<>(mirrorPkgs());
+        n.remove(pkg);
+        prefs().edit().putStringSet("mirror_pkgs", n).apply();
+        logEvent("移出映射名单：" + pkg);
+        backToGlasses();
+        bringToFront(pkg);
     }
 
     /** 顶栏的 ✕：关掉眼镜上的这个 App（和以前标题栏的 ✕ 一样，从多任务里移除），下次插眼镜也不再恢复它 */
@@ -1303,8 +1340,11 @@ public class GlassService extends AccessibilityService implements DisplayManager
     }
 
     /** 眼镜上最上层的 App 窗口属于哪个包（标题栏是 SystemUI 的应用窗口、层级最高，不算） */
-    private String topAppPkg() {
-        List<AccessibilityWindowInfo> wins = glassesWindows();
+    private String topAppPkg() { return glassesId == -1 ? null : topPkgOn(glassesId); }
+
+    /** 某块屏上最上层的 App 窗口属于哪个包 */
+    private String topPkgOn(int displayId) {
+        List<AccessibilityWindowInfo> wins = getWindowsOnAllDisplays().get(displayId);
         if (wins == null) return null;
         // 每个窗口只取一次包名：窗口随时会消失，第二次取可能就是 null（2026-11-15 插眼镜时在这里崩过一次）
         AccessibilityWindowInfo top = null;
@@ -1837,6 +1877,13 @@ public class GlassService extends AccessibilityService implements DisplayManager
         ops.addView(ballChip(wc, "🏠 手机桌面", () -> { setBallExpanded(false); goPhoneHome(); }));
         ops.addView(ballChip(wc, "🔔 通知", () -> { backToGlasses(); openLauncherOn("通知"); }));
         ballMenu.addView(ops);
+        // 手机上正开着的映射 App：加错了（或者它在眼镜上其实正常），一下改回在眼镜上跑
+        String cur = topPkgOn(Display.DEFAULT_DISPLAY);
+        if (cur != null && mirrorPkgs().contains(cur)) {
+            android.widget.LinearLayout undo = ballRow(wc);
+            undo.addView(ballChip(wc, "↩ " + appLabel(cur) + " 移出映射，回眼镜跑", () -> removeFromMirror(cur)));
+            ballMenu.addView(undo);
+        }
 
         List<String> phone = new ArrayList<>(mirrorPkgs());
         java.util.Collections.sort(phone);
