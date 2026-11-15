@@ -162,6 +162,7 @@ public class LauncherActivity extends Activity {
             getSharedPreferences("glassdesk", MODE_PRIVATE).edit().remove("launcher_cat").apply();
         }
         buildCategories();
+        resumed = true;
         updateModeBtn();
         h.removeCallbacks(tick);
         h.postDelayed(tick, 30000);
@@ -180,7 +181,15 @@ public class LauncherActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        resumed = false;
         h.removeCallbacks(tick);
+    }
+
+    private boolean resumed;
+
+    /** 手机桌面布局重新读到了（FolderSync，主线程）：正显示着就马上重排，不用等下次打开 */
+    void onHomeLayoutChanged() {
+        if (resumed && !isFinishing() && !home.folderOpen()) buildCategories();
     }
 
     private final Runnable tick = new Runnable() {

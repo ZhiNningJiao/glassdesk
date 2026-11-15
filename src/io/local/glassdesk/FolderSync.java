@@ -186,6 +186,21 @@ final class FolderSync {
                 JSONObject layout = readLayout(root, w);
                 if (layout == null) return;
                 String old = svc.prefs().getString("home", "");
+                // 行列数变了：再读到一次一样的才换（真改了桌面网格会一直是新的；动画中间读错的不会连着两次一样）。
+                // 旧的本身就不像手机桌面（之前读坏存下的）就直接换。
+                String grid = layout.optInt("cols") + "x" + layout.optInt("rows"), oldGrid = "";
+                boolean oldSane = false;
+                try {
+                    JSONObject o = new JSONObject(old);
+                    oldGrid = o.optInt("cols") + "x" + o.optInt("rows");
+                    oldSane = o.optInt("cols") >= 3 && o.optInt("cols") <= 7;
+                } catch (Exception ignored) { }
+                if (oldSane && !grid.equals(oldGrid) && !grid.equals(pendingGrid)) {
+                    pendingGrid = grid;
+                    Log.i(TAG, "home layout 网格 " + oldGrid + " → " + grid + "，等下次读到一样的再换");
+                    return;
+                }
+                pendingGrid = null;
                 JSONObject cmp = new JSONObject(layout.toString());
                 cmp.remove("updated");
                 String oldCmp = "";
@@ -196,6 +211,7 @@ final class FolderSync {
                 if (!cmp.toString().equals(oldCmp)) {
                     svc.prefs().edit().putString("home", layout.toString()).apply();
                     Log.i(TAG, "home layout " + layout.optJSONArray("pages").length() + " pages, dock " + layout.optJSONArray("dock"));
+                    h.post(() -> { LauncherActivity la = LauncherActivity.instance; if (la != null) la.onHomeLayoutChanged(); });
                 }
             } catch (Exception e) {
                 Log.w(TAG, "layout read failed " + e);
@@ -207,6 +223,22 @@ final class FolderSync {
         String type, name;
         final Rect b = new Rect();
     }
+
+    /** 出现最多的那档尺寸（8px 一档，一样多取大的），返回这一档里的中位值 */
+    private static int mostCommon(List<Integer> vals) {
+        java.util.TreeMap<Integer, Integer> hist = new java.util.TreeMap<>();
+        for (int v : vals) hist.merge(v / 8, 1, Integer::sum);
+        int best = -1, bestN = 0;
+        for (Map.Entry<Integer, Integer> e : hist.entrySet()) if (e.getValue() >= bestN) { best = e.getKey(); bestN = e.getValue(); }
+        if (best < 0) return 0;
+        List<Integer> in = new ArrayList<>();
+        for (int v : vals) if (v / 8 == best) in.add(v);
+        java.util.Collections.sort(in);
+        return in.get(in.size() / 2);
+    }
+
+    private volatile String lastRejected;
+    private String pendingGrid;
 
     private JSONObject readLayout(AccessibilityNodeInfo root, int screenW) throws Exception {
         List<AccessibilityNodeInfo> wsl = root.findAccessibilityNodeInfosByViewId(ID_WORKSPACE);
@@ -238,15 +270,21 @@ final class FolderSync {
             cells.add(c);
         }
         if (cells.isEmpty()) return null;
-        // 格子大小、原点：从完整在屏幕内的 App/文件夹量
-        int cellW = Integer.MAX_VALUE, cellH = Integer.MAX_VALUE, ox = Integer.MAX_VALUE, oy = Integer.MAX_VALUE;
+        // 格子大小、原点：从完整在屏幕内的 App/文件夹量。取「最常见」的宽高，不取最小值：
+        //  翻页翻到一半、桌面动画没停时，屏幕边上的格子被裁成半个，取最小值会把格子量小一半
+        //  （2026-11-15 22:55 读成 9 列 × 8 行，眼镜桌面的图标全缩成一半）。贴着屏幕边的格子不拿来量。
+        List<Integer> ws = new ArrayList<>(), hts = new ArrayList<>();
+        int ox = Integer.MAX_VALUE, oy = Integer.MAX_VALUE;
         for (Cell c : cells) {
             oy = Math.min(oy, c.b.top);
-            if (c.b.right <= c.b.left || c.b.left >= screenW) continue;
+            if (c.b.right <= c.b.left || c.b.left <= 0 || c.b.right >= screenW) continue;
             ox = Math.min(ox, c.b.left);
-            if (!"widget".equals(c.type)) { cellW = Math.min(cellW, c.b.width()); cellH = Math.min(cellH, c.b.height()); }
+            if ("widget".equals(c.type)) continue;
+            ws.add(c.b.width());
+            hts.add(c.b.height());
         }
-        if (cellW == Integer.MAX_VALUE || cellW < 50 || cellH < 50 || ox == Integer.MAX_VALUE) return null;
+        int cellW = mostCommon(ws), cellH = mostCommon(hts);
+        if (cellW < 50 || cellH < 50 || ox == Integer.MAX_VALUE) return null;
         int stride = screenW + 1;
         int cols = Math.max(1, Math.round((screenW - 2f * ox) / cellW));
         int rows = 1;
@@ -269,6 +307,12 @@ final class FolderSync {
                 if (e.optInt("c") == col && e.optInt("r") == row) { dup = true; break; }
             }
             if (!dup) arr.put(o);
+        }
+        if (cols < 3 || cols > 7 || rows > 10) {          // 手机桌面是 4~6 列：不像的话多半是读在动画中间，不用
+            String r = cols + "×" + rows + "（格子 " + cellW + "×" + cellH + "，原点 " + ox + "," + oy + "）";
+            Log.w(TAG, "home layout 不像手机桌面，不用：" + r);
+            if (!r.equals(lastRejected)) { lastRejected = r; String m = "手机桌面布局读到 " + r + "，不像，没用"; h.post(() -> svc.logEvent(m)); }
+            return null;
         }
         JSONArray pageArr = new JSONArray();
         for (JSONArray a : pages.values()) pageArr.put(a);

@@ -606,6 +606,14 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (already) {
             ensureServerLater(1500);
             unparkMirror();
+            // GlassDesk 进程重启过（重装、崩溃）时，眼镜上的 GlassDesk 桌面跟着没了，露出系统那个空荡荡的风景图，
+            // 又不会再有窗口变化事件来触发接管。只在系统空桌面确实在最上面时补开，不顶掉你正开着的 App。
+            h.postDelayed(() -> {
+                if (id == glassesId && !exited() && isTopApp("com.android.launcher")) {
+                    logEvent("眼镜上露出系统空桌面，换回 GlassDesk 桌面");
+                    openLauncherOn(null);
+                }
+            }, 1500);
             lastEvent = "服务重连，沿用这次插入的状态";
             Log.i(TAG, lastEvent + " " + key);
             return;
