@@ -49,6 +49,13 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
     private volatile int displayId = -1;
     private int vw, vh, vdpi;
     private boolean launched;
+    /** App 开进虚拟屏的时间（uptime）；刚开的头两秒虚拟屏上闪过它自己的空桌面不算「退到底」 */
+    long launchedAt;
+    /** 在眼镜最前面（resumed）：触控板的返回发给这个窗口里的 App */
+    volatile boolean onTop;
+
+    @Override protected void onResume() { super.onResume(); onTop = true; }
+    @Override protected void onPause() { onTop = false; super.onPause(); }
     private Runnable afterLaunch;
     private long touchDown;
 
@@ -221,6 +228,7 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         afterLaunch = null;
         s.launchOnDisplay(pkg, id, () -> {
             launched = true;
+            launchedAt = android.os.SystemClock.uptimeMillis();
             if (after != null) h.postDelayed(after, 600);
         });
     }
@@ -266,7 +274,9 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         else super.onBackPressed();
     }
 
-    private void sendBack() {
+    /** 返回：发给虚拟屏上的 App，然后看它是不是退到底了（触控板、按键都走这里） */
+    void sendBack() {
+        Log.i(TAG, "返回 → 虚拟屏 " + displayId);
         Server.key(displayId, KeyEvent.KEYCODE_BACK);
         GlassService s = GlassService.instance;
         if (s != null) s.afterWindowBack(this);

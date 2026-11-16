@@ -222,6 +222,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_RECENTS.equals(a)) {
                 getSystemService(android.app.NotificationManager.class).cancel(NOTIF_STUCK);
                 performGlobalAction(GLOBAL_ACTION_RECENTS);
+            } else if ("io.local.glassdesk.BACK".equals(a)) {
+                if (touchpad != null) touchpad.back();
             } else if ("io.local.glassdesk.GYROSTAT".equals(a)) {
                 if (touchpad != null) Log.i(TAG, touchpad.gyroStats());
             } else if ("io.local.glassdesk.CLICK".equals(a)) {
@@ -494,7 +496,82 @@ public class GlassService extends AccessibilityService implements DisplayManager
         if (touchpad != null) touchpad.updatePill();
         openLauncherOn(null);                            // 桌面马上换过来
         workHint(on ? "💼 工作模式" : "🏠 通用模式");
-        if (on) connectCorplink();
+        if (on) connectCorplink(); else disconnectCorplink();
+    }
+
+    /** 现在的 VPN 确定是飞连的（看不出来返回 false，宁可不断也不乱点）。后台线程调。 */
+    private boolean corplinkActiveSure() { return vpnUp() && CORPLINK.equals(activeVpnPkg()); }
+
+    /**
+     * 断开飞连：它的下拉快捷开关只会「连」，连着时点它没反应；强停它也会被它自己的常驻进程马上拉起来重连
+     * （2026-11-16 试过）。只能点它首页「VPN 网络」那个开关：在眼镜上打开飞连，找 id 为 switch_vpn 的开关点一下，
+     * 点完回眼镜桌面（眼镜上会闪一下飞连）。点开关不弹确认框（实测）。
+     * 不在手机主屏上开：黑屏层整个盖着它，无障碍就看不到它的窗口（实测找不到开关）。后台线程调。
+     * @return 找到并点了开关
+     */
+    private boolean clickCorplinkSwitch() {
+        Intent li = getPackageManager().getLaunchIntentForPackage(CORPLINK);
+        if (li == null || li.getComponent() == null) return false;
+        String comp = li.getComponent().flattenToShortString();
+        int g = glassesId;
+        if (g == -1) return false;
+        if (Shell.ready() && Shell.safe(comp)) Shell.run("am start --display " + g + " -n " + comp);   // shell 开不弹「关联启动」
+        else {
+            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ActivityOptions o = ActivityOptions.makeBasic();
+            o.setLaunchDisplayId(g);
+            try { startActivity(li, o.toBundle()); } catch (Exception e) { return false; }
+        }
+        for (int i = 0; i < 16; i++) {
+            try { Thread.sleep(400); } catch (InterruptedException ignored) { }
+            List<AccessibilityWindowInfo> wins = getWindowsOnAllDisplays().get(g);
+            if (wins == null) continue;
+            for (AccessibilityWindowInfo w : wins) {
+                if (!CORPLINK.equals(pkgOf(w))) continue;
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r == null) continue;
+                List<AccessibilityNodeInfo> sw = r.findAccessibilityNodeInfosByViewId(CORPLINK + ":id/switch_vpn");
+                if (sw == null || sw.isEmpty()) continue;
+                boolean ok = sw.get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                Log.i(TAG, "点飞连的 VPN 开关 → " + ok);
+                h.postDelayed(() -> { forgetApp(CORPLINK); openLauncherOn(null); }, 600);   // 回眼镜桌面，飞连不进任务栏
+                return ok;
+            }
+        }
+        Log.i(TAG, "飞连首页没找到 VPN 开关");
+        h.post(() -> openLauncherOn(null));
+        return false;
+    }
+
+    /** 切回通用：飞连连着就断开（点它首页的开关）。只在确认现在连着的是飞连时才点，免得反而把它连上。 */
+    private void disconnectCorplink() {
+        if (workBusy) return;
+        workBusy = true;
+        new Thread(() -> {
+            try {
+                String msg;
+                if (corplinkActiveSure()) {
+                    workHint("🏠 通用模式 · 正在断开飞连…");
+                    boolean clicked = clickCorplinkSwitch();
+                    boolean still = true;
+                    for (int i = 0; i < 8 && still; i++) {
+                        try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+                        still = corplinkActiveSure();
+                    }
+                    msg = !still ? "飞连已断开" : clicked ? "飞连没断开，去飞连里断一下" : "没找到飞连的开关，去飞连里断一下";
+                } else if (!Shell.ready()) {
+                    msg = "没有增强模式，飞连要你自己断";
+                } else {
+                    msg = "飞连本来就没连";
+                }
+                logEvent("通用模式：" + msg);
+                String m2 = msg;
+                h.post(() -> { workBusy = false; workHint("🏠 通用模式 · " + m2); });
+            } catch (Throwable t) {
+                workBusy = false;
+                reportCaught("work-off", t);
+            }
+        }, "glassdesk-work").start();
     }
 
     /** 现在有没有 VPN 连着（不分是谁的） */
@@ -509,14 +586,23 @@ public class GlassService extends AccessibilityService implements DisplayManager
         return false;
     }
 
-    /** 飞连的 VPN 连着吗。增强模式下能看出 VPN 是谁的；看不出来时有 VPN 就算。后台线程调。 */
+    /**
+     * 增强模式下看 VPN 是哪个 App 的（dumpsys vpn_management 的 Active package name；没有增强模式返回 null）。
+     * 注意它断开以后还留着上一次的包名和网络能力，所以「连没连着」一定要另外用 vpnUp() 看。后台线程调。
+     */
+    private String activeVpnPkg() {
+        if (!Shell.ready()) return null;
+        String out = Shell.run("dumpsys vpn_management");
+        if (out == null) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Active package name: (\\S+)").matcher(out);
+        return m.find() ? m.group(1) : "";
+    }
+
+    /** 飞连连着吗：有 VPN 连着（飞连是全局模式，GlassDesk 也走它，看得见），而且是飞连的。后台线程调。 */
     private boolean corplinkUp() {
         if (!vpnUp()) return false;
-        if (!Shell.ready()) return true;
-        String out = Shell.run("dumpsys vpn_management");
-        if (out == null) return true;
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Active package name: (\\S+)").matcher(out);
-        return !m.find() || CORPLINK.equals(m.group(1));
+        String p = activeVpnPkg();
+        return p == null || p.isEmpty() || CORPLINK.equals(p);
     }
 
     private void workHint(String s) { h.post(() -> { if (touchpad != null) touchpad.showHint(s); }); }
@@ -534,12 +620,19 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 String vpn;
                 if (up) vpn = "飞连已连着";
                 else if (Shell.ready()) {
+                    // 先点下拉快捷开关（最轻）；4 秒没连上（强停过飞连之后快捷开关会失灵，2026-11-16 遇到）
+                    // 再去点它首页的 VPN 开关
                     Shell.run("cmd statusbar click-tile " + CORPLINK_TILE);
-                    for (int i = 0; i < 16 && !up; i++) {
+                    for (int i = 0; i < 8 && !up; i++) {
                         try { Thread.sleep(500); } catch (InterruptedException ignored) { }
-                        up = vpnUp();
+                        up = corplinkUp();
                     }
-                    up = up && corplinkUp();
+                    if (!up && clickCorplinkSwitch()) {
+                        for (int i = 0; i < 12 && !up; i++) {
+                            try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+                            up = corplinkUp();
+                        }
+                    }
                     vpn = up ? "飞连已连上" : "飞连没连上";
                 } else vpn = "飞连没连";
                 boolean ok = up;
@@ -562,16 +655,48 @@ public class GlassService extends AccessibilityService implements DisplayManager
     //  App 的窗口不在了，就关掉眼镜窗口、回到眼镜桌面（工作模式下就是工作桌面），和普通 App 返回到底一样。
 
     void afterWindowBack(AppWindowActivity w) {
-        h.postDelayed(() -> {
+        h.removeCallbacks(windowBackCheck);
+        windowBackTarget = w;
+        h.postDelayed(windowBackCheck, 700);
+    }
+
+    private AppWindowActivity windowBackTarget;
+    private final Runnable windowBackCheck = () -> {
+        AppWindowActivity w = windowBackTarget;
+        if (w != null) checkWindowEmpty(w);
+    };
+
+    private void checkWindowEmpty(AppWindowActivity w) {
+        {
             if (AppWindowActivity.instance != w || w.displayId() < 0 || w.isFinishing()) return;
             List<AccessibilityWindowInfo> wins = getWindowsOnAllDisplays().get(w.displayId());
+            StringBuilder seen = new StringBuilder();
+            boolean appShown = false;
             if (wins != null) for (AccessibilityWindowInfo x : wins) {
-                if (x.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.pkg() != null && w.pkg().equals(pkgOf(x))) return;
+                String p = pkgOf(x);
+                seen.append(x.getType()).append(':').append(p).append(' ');
+                if (x.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.pkg() != null && w.pkg().equals(p)) appShown = true;
             }
+            Log.i(TAG, "窗口返回后检查 display " + w.displayId() + " → " + (wins == null ? "看不到这块屏" : seen.toString()));
+            if (appShown) return;
             Log.i(TAG, "眼镜窗口里 " + w.pkg() + " 退到底了 → 关窗口回眼镜桌面");
             w.finishAndRemoveTask();
             openLauncherOn(null);
-        }, 700);
+        }
+    }
+
+    /**
+     * 兜底：虚拟屏上露出了它自己的空桌面（大山壁纸那张），说明窗口里的 App 已经退到后台——
+     * 不管是哪条路径的返回（2026-11-16 我在现场一路返回停在了壁纸上）。开窗头两秒不算（App 还在挪进来）。
+     */
+    private void onVirtualDisplayHome(AccessibilityEvent e) {
+        AppWindowActivity w = AppWindowActivity.instance;
+        if (w == null || w.displayId() < 0 || e.getDisplayId() != w.displayId()) return;
+        CharSequence c = e.getClassName();
+        if (c == null || !c.toString().contains("SecondaryDisplayLauncher")) return;
+        Log.i(TAG, "虚拟屏 " + e.getDisplayId() + " 露出空桌面");
+        if (w.launchedAt == 0 || android.os.SystemClock.uptimeMillis() - w.launchedAt < 2000) return;
+        afterWindowBack(w);
     }
 
     String appLabel(String pkg) {
@@ -695,6 +820,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction("io.local.glassdesk.WORK");
         f.addAction("io.local.glassdesk.CLICK");
         f.addAction("io.local.glassdesk.GYROSTAT");
+        f.addAction("io.local.glassdesk.BACK");
         f.addAction(ACTION_LAUNCHER);
         f.addAction(ACTION_EXIT);
         f.addAction(ACTION_RECENTS);
@@ -1308,6 +1434,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             acceptCastDialog();
         }
         if (glassesId == -1 || pendingUnlock || exited()) return;
+        if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && e.getDisplayId() != glassesId) onVirtualDisplayHome(e);
         if (t == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             AccessibilityNodeInfo src = e.getSource();
             if (src != null && "com.android.systemui:id/close_window".equals(src.getViewIdResourceName())

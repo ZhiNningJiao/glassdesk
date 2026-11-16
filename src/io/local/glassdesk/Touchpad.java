@@ -1156,8 +1156,11 @@ final class Touchpad {
     }
 
     /** 右键 = 返回：发给眼镜那块屏（小服务在时按返回键，不在时无障碍返回） */
-    private void back() {
+    void back() {
         if (recentsShown()) { hideRecents(); return; }
+        // 眼镜窗口（飞书、微信）在最前面：返回发给窗口里的 App，退到底就关窗口回眼镜桌面
+        AppWindowActivity w = AppWindowActivity.instance;
+        if (w != null && w.onTop && w.displayId() >= 0) { w.sendBack(); return; }
         if (!(mouse() && Server.key(displayId, android.view.KeyEvent.KEYCODE_BACK))) {
             svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
         }

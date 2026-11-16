@@ -88,6 +88,16 @@ public final class ShellServer extends Binder {
             IBinder client = reply.getBinder("client");
             if (client == null) return false;
             client.linkToDeath(() -> { Log.i(TAG, "GlassDesk 没了，退出"); System.exit(0); }, 0);
+            // 兜底：死亡通知偶尔收不到（2026-11-16 发现手机上挂着 3 个旧小服务，还占着一块 3456x1944 的虚拟屏），
+            // 每 5 秒 ping 一次 GlassDesk，不通就退出（虚拟屏、陀螺仪都跟着释放）
+            Thread watch = new Thread(() -> {
+                while (true) {
+                    try { Thread.sleep(5000); } catch (InterruptedException e) { return; }
+                    if (!client.pingBinder()) { Log.i(TAG, "GlassDesk ping 不通，退出"); System.exit(0); }
+                }
+            }, "glassdesk-clientwatch");
+            watch.setDaemon(true);
+            watch.start();
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "hand over failed", t);
@@ -190,7 +200,8 @@ public final class ShellServer extends Binder {
                 p.writeFloat(ev.values[2]);
                 sink.transact(SENSOR_EVENT, p, null, IBinder.FLAG_ONEWAY);
             } catch (Exception e) {
-                sensorSink = null;                       // GlassDesk 那头没了
+                sensorSink = null;                       // GlassDesk 那头没了：陀螺仪也关掉，别空转耗电
+                try { sensorManager.unregisterListener(this); } catch (Throwable ignored) { }
             } finally {
                 p.recycle();
             }

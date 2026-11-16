@@ -84,7 +84,7 @@ final class Dock {
             bg.setStroke(Math.round(dp), 0x33FFFFFF);
             bar.setBackground(bg);
 
-            bar.addView(textButton(wc, "◀", "返回", () -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)));
+            bar.addView(textButton(wc, "◀", "返回", () -> touchpad.back()));     // 和触控板的返回同一条路（眼镜窗口里的 App 退到底会关窗口回桌面）
             bar.addView(textButton(wc, "⌂", "桌面", () -> svc.openLauncherOn(null)));
             bar.addView(divider(wc));
 
