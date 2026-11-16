@@ -176,5 +176,15 @@ final class Server {
         return callInt(ShellServer.DISPLAY_MODE, d, false);
     }
 
+    /** 让小服务替我们读陀螺仪+重力，转发到 sink（null = 停）。不要在主线程调用。 */
+    static boolean sensors(IBinder sink, int gyroUs) {
+        if (!alive()) return false;
+        Parcel d = begin();
+        d.writeInt(sink != null ? 1 : 0);
+        if (sink != null) d.writeStrongBinder(sink);
+        d.writeInt(gyroUs);
+        return callInt(ShellServer.SENSORS, d, false) == 1;
+    }
+
     static boolean ping() { return callInt(ShellServer.PING, begin(), false) == 1; }
 }

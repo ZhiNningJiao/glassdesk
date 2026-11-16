@@ -222,6 +222,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_RECENTS.equals(a)) {
                 getSystemService(android.app.NotificationManager.class).cancel(NOTIF_STUCK);
                 performGlobalAction(GLOBAL_ACTION_RECENTS);
+            } else if ("io.local.glassdesk.GYROSTAT".equals(a)) {
+                if (touchpad != null) Log.i(TAG, touchpad.gyroStats());
             } else if ("io.local.glassdesk.CLICK".equals(a)) {
                 if (touchpad != null) touchpad.debugClick(i.getIntExtra("x", 960), i.getIntExtra("y", 540), i.getIntExtra("ms", 80));
             } else if ("io.local.glassdesk.WORK".equals(a)) {
@@ -297,6 +299,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
     void launchOnGlasses(android.content.ComponentName cn) {
         int g = glassesId;
         if (g == -1 || cn == null) return;
+        if (isWideWindowApp(cn.getPackageName()) && Server.alive()) { openInWindow(cn.getPackageName(), null); return; }
         String comp = cn.flattenToShortString();
         if (!Shell.ready() || !Shell.safe(comp)) { launchDirect(cn, g); return; }
         Rect full = fullRect();
@@ -351,6 +354,124 @@ public class GlassService extends AccessibilityService implements DisplayManager
         atRisk.remove(pkg);
         logEvent("加入映射名单：" + pkg);
         openMirrored(pkg, null);
+    }
+
+    // ---------------- 点输入框点偏了一点：帮忙点进去 ----------------
+    //  眼镜是 160 dpi，飞书聊天的输入框看着有 60px 高，真正能点出键盘的只有中间那一行字（29px）。
+    //  手机上屏幕密、手指粗，没这个问题；用光标点就经常差几个像素，点了没反应（2026-11-16 实测：
+    //  输入框上下各有十几像素点了不出键盘）。所以一次干脆的点击之后看一眼：没点中任何输入框、
+    //  但正上方或正下方 30px 内有一个，就把光标吸过去再点一下。别的 App 的细输入框同样受益。
+
+    static final int EDIT_SNAP = 30;
+
+    private static final class EditHit {
+        boolean direct, blocked;
+        int dist = Integer.MAX_VALUE;
+        final Rect bounds = new Rect();
+    }
+
+    void assistEditClick(int x, int y) {
+        if (glassesId == -1) return;
+        h.postDelayed(() -> {
+            try { editAssist(x, y); } catch (Exception e) { Log.w(TAG, "edit assist " + e); }
+        }, 120);
+    }
+
+    /**
+     * 点击落在哪块屏的哪个坐标：点在眼镜窗口（虚拟屏）的画面里就换算成虚拟屏坐标，否则就是眼镜屏本身。
+     * @return {displayId, x, y, 每个眼镜像素合多少目标像素 ×1000}
+     */
+    private int[] clickTarget(int x, int y) {
+        AppWindowActivity w = AppWindowActivity.instance;
+        if (w != null && w.displayId() >= 0) {
+            int[] p = w.glassesToVirtual(x, y);
+            if (p != null) return new int[]{w.displayId(), p[0], p[1], Math.round(w.scale() * 1000)};
+        }
+        return new int[]{glassesId, x, y, 1000};
+    }
+
+    /** 目标屏坐标 → 眼镜屏坐标（补点要从眼镜这边点） */
+    private int[] toGlasses(int display, int x, int y) {
+        AppWindowActivity w = AppWindowActivity.instance;
+        if (display != glassesId && w != null && w.displayId() == display) return w.virtualToGlasses(x, y);
+        return new int[]{x, y};
+    }
+
+    private void editAssist(int gx, int gy) {
+        if (touchpad == null) return;
+        int[] t = clickTarget(gx, gy);
+        int disp = t[0], x = t[1], y = t[2];
+        int snap = EDIT_SNAP * t[3] / 1000;
+        List<AccessibilityWindowInfo> wins = getWindowsOnAllDisplays().get(disp);
+        if (wins == null) return;
+        // 点的位置最上面那层窗口必须是普通 App（键盘、任务栏、我们自己的层都不管）
+        AccessibilityWindowInfo top = null;
+        Rect wb = new Rect();
+        for (AccessibilityWindowInfo w : wins) {
+            w.getBoundsInScreen(wb);
+            if (!wb.contains(x, y)) continue;
+            if (w.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && wb.width() < 120) continue;   // 光标自己
+            if (top == null || w.getLayer() > top.getLayer()) top = w;
+        }
+        if (top == null || top.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) return;
+        String pkg = pkgOf(top);
+        if (pkg == null || pkg.equals(getPackageName()) || pkg.startsWith("com.android.systemui")) return;
+        AccessibilityNodeInfo root = top.getRoot();
+        if (root == null) return;
+        EditHit hit = new EditHit();
+        findEditNear(root, x, y, hit, 0, snap);
+        if (hit.direct) {
+            // 点中了输入框：飞书这类第一下只拿到焦点（光标在闪）、不弹键盘，要再点一下（2026-11-16 实测）。等一会儿看键盘出没出来
+            h.postDelayed(() -> {
+                try { imeFollowUp(disp, gx, gy, pkg); } catch (Exception e) { Log.w(TAG, "ime follow-up " + e); }
+            }, 450);
+            return;
+        }
+        if (hit.blocked || hit.dist > snap) return;
+        int[] g = toGlasses(disp, x, hit.bounds.centerY());
+        Log.i(TAG, "点偏了 " + hit.dist + "px 的输入框，补点 " + pkg + " " + hit.bounds.toShortString() + " @" + disp);
+        touchpad.assistClick(g[0], g[1]);
+    }
+
+    /** 输入框已经有焦点、键盘却没弹出来：在原地再点一下 */
+    private void imeFollowUp(int disp, int gx, int gy, String pkg) {
+        List<AccessibilityWindowInfo> wins = getWindowsOnAllDisplays().get(disp);
+        if (wins == null) return;
+        AccessibilityNodeInfo focus = null;
+        for (AccessibilityWindowInfo w : wins) {
+            if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return;   // 键盘出来了
+            if (focus == null && w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r != null) focus = r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            }
+        }
+        if (focus == null || !focus.isEditable() || focus.getPackageName() == null || !pkg.contentEquals(focus.getPackageName())) return;
+        Log.i(TAG, "输入框有焦点但键盘没出来，再点一下 " + pkg + " @" + disp);
+        touchpad.assistClick(gx, gy);
+    }
+
+    /** 只往「放大 EDIT_SNAP 后还包含这个点」的节点里找，所以很快 */
+    private void findEditNear(AccessibilityNodeInfo n, int x, int y, EditHit hit, int depth, int snap) {
+        if (n == null || depth > 40 || hit.direct) return;
+        Rect b = new Rect();
+        n.getBoundsInScreen(b);
+        if (x < b.left - snap || x > b.right + snap || y < b.top - snap || y > b.bottom + snap) return;
+        if (!n.isVisibleToUser()) return;
+        boolean inside = b.contains(x, y);
+        if (n.isEditable()) {
+            if (inside) { hit.direct = true; return; }
+            if (x >= b.left && x <= b.right) {
+                int d = y < b.top ? b.top - y : y - b.bottom;
+                if (d >= 0 && d < hit.dist) { hit.dist = d; hit.bounds.set(b); }
+            }
+            return;
+        }
+        int cc = n.getChildCount();
+        // 点中的本来就是个按钮/图标：那一下是点它的，不抢
+        if (inside && cc == 0 && n.isClickable()
+                && (n.getText() != null || n.getContentDescription() != null
+                || String.valueOf(n.getClassName()).matches(".*(Button|Image).*"))) hit.blocked = true;
+        for (int i = 0; i < cc && i < 200; i++) findEditNear(n.getChild(i), x, y, hit, depth + 1, snap);
     }
 
     // ---------------- 工作模式：飞连连上 + Slack / Linear / 飞书 开在眼镜上 ----------------
@@ -551,6 +672,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_POINTER);
         f.addAction("io.local.glassdesk.WORK");
         f.addAction("io.local.glassdesk.CLICK");
+        f.addAction("io.local.glassdesk.GYROSTAT");
         f.addAction(ACTION_LAUNCHER);
         f.addAction(ACTION_EXIT);
         f.addAction(ACTION_RECENTS);
@@ -1712,7 +1834,19 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     Set<String> windowPkgs() { return prefs().getStringSet("window_pkgs", DEFAULT_WINDOW); }
 
-    boolean isWindowApp(String pkg) { return pkg != null && windowPkgs().contains(pkg); }
+    /**
+     * 横屏铺满的眼镜窗口：飞书。聊天这些原生界面在眼镜大屏上好用，但审批、汇报、日报这些网页/小程序
+     * 不管开在哪块屏上都按手机密度（3 倍）排版，直接开在眼镜上字大两倍多、排不下（2026-11-16 实测）。
+     * 放进按手机密度画、再缩小铺满眼镜的虚拟屏：原生界面还是宽屏，网页是一条手机宽的竖栏，都正常。
+     * 不能等网页出现了再挪进去：任务换屏时飞书的网页页面会被重建，一重建就自己关了（2026-11-16 试过）。
+     */
+    static final Set<String> DEFAULT_WIDE_WINDOW = new java.util.HashSet<>(java.util.Collections.singletonList("com.ss.android.lark"));
+
+    Set<String> wideWindowPkgs() { return prefs().getStringSet("window_wide_pkgs", DEFAULT_WIDE_WINDOW); }
+
+    boolean isWideWindowApp(String pkg) { return pkg != null && wideWindowPkgs().contains(pkg); }
+
+    boolean isWindowApp(String pkg) { return pkg != null && (windowPkgs().contains(pkg) || isWideWindowApp(pkg)); }
 
     /** 在眼镜的 App 窗口里打开 pkg；onDisplay 拿到虚拟屏 id 后执行（通知跳到某条消息用），可以为 null */
     void openInWindow(String pkg, java.util.function.IntConsumer onDisplay) {

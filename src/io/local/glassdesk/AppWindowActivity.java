@@ -30,10 +30,19 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
     static final String EXTRA_PKG = "pkg";
     /** App 排版用的宽度（dp）：和手机差不多，布局不变形 */
     static final int LAYOUT_DP = 400;
+    /** 横屏铺满的窗口（飞书）：App 看到的高度（dp）。1944 像素 @480 dpi，缩小放进眼镜的 1080 */
+    static final int WIDE_LAYOUT_DP_H = 648;
 
     static volatile AppWindowActivity instance;
 
     private final Handler h = new Handler(Looper.getMainLooper());
+    /**
+     * 虚拟屏的建/改尺寸/换画布/释放都排在这一条线程上，按发生的先后执行。
+     * 以前每次各开一条线程：窗口一闪（飞书开审批页、再点一次打开）画布先销毁再重建，
+     * 「设成空画布」偶尔比「设成新画布」后到，虚拟屏就一直是关着的（state OFF），App 被系统当成睡着了，整块黑屏
+     * （2026-11-16 抓到：VirtualDisplayAdapter 只收到一次 Update surface，之后屏一直 OFF）。
+     */
+    private static final java.util.concurrent.ExecutorService vdExec = java.util.concurrent.Executors.newSingleThreadExecutor();
     private SurfaceView sv;
     private TextView hint;
     private String pkg;
@@ -46,12 +55,22 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
     int displayId() { return displayId; }
     void markClosing() { closing = true; }
     String pkg() { return pkg; }
+    /** 这个 App 用横屏铺满的窗口（而不是竖着的手机形状） */
+    private boolean wide;
+    private FrameLayout rootView;
+
+    private static boolean isWide(String p) {
+        GlassService s = GlassService.instance;
+        return s != null && s.isWideWindowApp(p);
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         instance = this;
         pkg = getIntent().getStringExtra(EXTRA_PKG);
+        wide = isWide(pkg);
         FrameLayout root = new FrameLayout(this);
+        rootView = root;
         root.setBackgroundColor(0xFF0B0D11);
         sv = new SurfaceView(this);
         sv.getHolder().addCallback(this);
@@ -75,6 +94,9 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         super.onNewIntent(i);
         String p = i.getStringExtra(EXTRA_PKG);
         if (p != null && !p.equals(pkg)) { pkg = p; launched = false; }
+        boolean wasWide = wide;
+        wide = isWide(pkg);
+        if (wide != wasWide && rootView != null) layoutSurface(rootView);   // 换了形状：虚拟屏跟着改尺寸
         if (displayId >= 0) launchApp();
     }
 
@@ -83,13 +105,61 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         if (displayId >= 0 && launched) r.run(); else afterLaunch = r;
     }
 
-    /** 竖着的手机形状，尽量高；宽高比 0.62，App 看到的是 400dp 宽 */
+    /** 虚拟屏像素 / 窗口像素：虚拟屏按手机的像素密度画，再缩小放进窗口 */
+    private float scale = 1f;
+
+    float scale() { return scale; }
+
+    /** 眼镜屏坐标 → 虚拟屏坐标；不在窗口画面里返回 null */
+    int[] glassesToVirtual(int gx, int gy) {
+        if (sv == null || sv.getWidth() <= 0) return null;
+        int[] loc = new int[2];
+        sv.getLocationOnScreen(loc);
+        float lx = gx - loc[0], ly = gy - loc[1];
+        if (lx < 0 || ly < 0 || lx >= sv.getWidth() || ly >= sv.getHeight()) return null;
+        return new int[]{Math.round(lx * scale), Math.round(ly * scale)};
+    }
+
+    /** 虚拟屏坐标 → 眼镜屏坐标 */
+    int[] virtualToGlasses(int vx, int vy) {
+        int[] loc = new int[2];
+        sv.getLocationOnScreen(loc);
+        return new int[]{loc[0] + Math.round(vx / scale), loc[1] + Math.round(vy / scale)};
+    }
+
+    /**
+     * 竖着的手机形状，尽量高；宽高比 0.62，App 看到的是 400dp 宽。
+     * 虚拟屏用手机自己的像素密度（480 dpi）画、再缩小放进窗口，而不是按窗口像素用低 dpi 画：
+     * 飞书的网页/小程序（审批、汇报……）不管在哪块屏上都按手机的密度（3 倍）排版，
+     * 虚拟屏要是 268 dpi，网页就只有 220 来个 CSS 像素宽、字放大将近一倍、排不下（2026-11-16 实测）。
+     * 虚拟屏和手机同一个密度，原生界面和网页就对上了，看起来和手机上一模一样（缩小版），字也更清楚。
+     */
     private void layoutSurface(FrameLayout root) {
         int ww = root.getWidth(), wh = root.getHeight();
         if (ww <= 0 || wh <= 0) return;
-        int hgt = wh - (wh % 2), w = Math.min(ww, Math.round(hgt * 0.62f));
-        w -= w % 2;
-        sv.getHolder().setFixedSize(w, hgt);
+        float phone = android.content.res.Resources.getSystem().getDisplayMetrics().density;
+        int w, hgt, bw, bh;
+        if (wide) {
+            // 横屏铺满整个眼镜：聊天这些原生界面和直接开在眼镜上一样是宽屏；
+            // 网页/小程序（锁竖屏）在里面是一条手机宽（约 364dp）的竖栏，密度对、字正常
+            w = ww - ww % 2;
+            hgt = wh - wh % 2;
+            bh = Math.max(hgt, Math.round(WIDE_LAYOUT_DP_H * phone));
+            bh -= bh % 2;
+            scale = (float) bh / hgt;
+            bw = Math.round(w * scale);
+            bw -= bw % 2;
+        } else {
+            hgt = wh - (wh % 2);
+            w = Math.min(ww, Math.round(hgt * 0.62f));
+            w -= w % 2;
+            bw = Math.max(w, Math.round(LAYOUT_DP * phone));
+            bw -= bw % 2;
+            bh = Math.round(hgt * (float) bw / w);
+            bh -= bh % 2;
+            scale = (float) bw / w;
+        }
+        sv.getHolder().setFixedSize(bw, bh);
         sv.setLayoutParams(new FrameLayout.LayoutParams(w, hgt, Gravity.CENTER));
     }
 
@@ -111,11 +181,14 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int hgt) {
         if (w < 50 || hgt < 50 || !onGlasses()) return;
-        int dpi = Math.max(120, Math.round(w * 160f / LAYOUT_DP));
-        new Thread(() -> {
+        // 放大画的（scale > 1）就用手机自己的密度；没放大（手机密度很低时）退回按窗口宽排 400dp
+        int dpi = scale > 1.01f ? android.content.res.Resources.getSystem().getDisplayMetrics().densityDpi
+                : Math.max(120, Math.round(w * 160f / LAYOUT_DP));
+        android.view.Surface surface = holder.getSurface();
+        vdExec.execute(() -> {
             if (displayId < 0) {
                 if (!onGlasses()) return;
-                int id = Server.createDisplay("GlassDesk " + pkg, w, hgt, dpi, holder.getSurface());
+                int id = Server.createDisplay("GlassDesk " + pkg, w, hgt, dpi, surface);
                 if (id >= 0 && closing) {                              // 建的时候窗口关了：等一会儿再放（见 SystemUI 那个坑）
                     try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
                     Server.releaseDisplay(id);
@@ -129,15 +202,15 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
             } else {
                 boolean resized = w != vw || hgt != vh || dpi != vdpi;
                 if (resized) { Server.resizeDisplay(displayId, w, hgt, dpi); vw = w; vh = hgt; vdpi = dpi; }
-                Server.setSurface(displayId, holder.getSurface());
+                if (surface.isValid()) Server.setSurface(displayId, surface);
                 if (resized && launched) Shell.fillDisplay(pkg, displayId, w, hgt);   // 窗口被最大化：App 跟着铺满新尺寸
             }
-        }, "glassdesk-appwin").start();
+        });
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         int id = displayId;
-        if (id >= 0) new Thread(() -> Server.setSurface(id, null), "glassdesk-appwin").start();
+        if (id >= 0) vdExec.execute(() -> Server.setSurface(id, null));
     }
 
     private void launchApp() {
@@ -153,7 +226,7 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
     }
 
     // ---------------- 输入转发 ----------------
-    //  窗口里的坐标就是虚拟屏的坐标（虚拟屏按 SurfaceView 的像素大小建的）。
+    //  窗口里的坐标乘以 scale 就是虚拟屏的坐标（虚拟屏按手机密度画、缩小显示，见 layoutSurface）。
 
     private void forwardTouch(MotionEvent e) {
         int id = displayId;
@@ -163,7 +236,7 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         if (a != MotionEvent.ACTION_DOWN && a != MotionEvent.ACTION_MOVE && a != MotionEvent.ACTION_UP
                 && a != MotionEvent.ACTION_CANCEL) return;
         Server.inject(id, ShellServer.KIND_TOUCH, a == MotionEvent.ACTION_CANCEL ? MotionEvent.ACTION_UP : a,
-                e.getX(), e.getY(), 0, 0, 0, touchDown);
+                e.getX() * scale, e.getY() * scale, 0, 0, 0, touchDown);
     }
 
     private boolean forwardGeneric(MotionEvent e) {
@@ -171,11 +244,11 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         if (id < 0) return false;
         int a = e.getActionMasked();
         if (a == MotionEvent.ACTION_HOVER_MOVE || a == MotionEvent.ACTION_HOVER_ENTER) {
-            Server.inject(id, ShellServer.KIND_MOUSE, MotionEvent.ACTION_HOVER_MOVE, e.getX(), e.getY(), 0, 0, 0, 0);
+            Server.inject(id, ShellServer.KIND_MOUSE, MotionEvent.ACTION_HOVER_MOVE, e.getX() * scale, e.getY() * scale, 0, 0, 0, 0);
             return true;
         }
         if (a == MotionEvent.ACTION_SCROLL) {
-            Server.inject(id, ShellServer.KIND_MOUSE, MotionEvent.ACTION_SCROLL, e.getX(), e.getY(), 0,
+            Server.inject(id, ShellServer.KIND_MOUSE, MotionEvent.ACTION_SCROLL, e.getX() * scale, e.getY() * scale, 0,
                     e.getAxisValue(MotionEvent.AXIS_VSCROLL), e.getAxisValue(MotionEvent.AXIS_HSCROLL), 0);
             return true;
         }
@@ -205,11 +278,11 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         int id = displayId;
         displayId = -1;
         String p = pkg;
-        if (id >= 0) new Thread(() -> {
+        if (id >= 0) vdExec.execute(() -> {
             Server.releaseDisplay(id);                                   // App 回到手机
             GlassService s = GlassService.instance;
             if (s != null) s.repairAfterWindow(p);
-        }, "glassdesk-appwin").start();
+        });
         if (instance == this) instance = null;
         super.onDestroy();
     }

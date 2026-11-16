@@ -36,7 +36,9 @@ public final class ShellServer extends Binder {
     static final String DESCRIPTOR = "io.local.glassdesk.IShellServer";
     static final String AUTHORITY = "io.local.glassdesk.server";
     static final int PING = 1, INJECT = 2, CREATE_DISPLAY = 3, RESIZE_DISPLAY = 4, SET_SURFACE = 5, RELEASE_DISPLAY = 6,
-            IME_POLICY = 7, INJECT_KEY = 8, DISPLAY_MODE = 9;
+            IME_POLICY = 7, INJECT_KEY = 8, DISPLAY_MODE = 9, SENSORS = 10;
+    /** 陀螺仪转发：GlassDesk 交来的接收端收到的 transaction code */
+    static final int SENSOR_EVENT = IBinder.FIRST_CALL_TRANSACTION;
     /** INJECT 的 kind */
     static final int KIND_MOUSE = 0, KIND_TOUCH = 1;
 
@@ -165,6 +167,96 @@ public final class ShellServer extends Binder {
             FLAG_ROTATES_WITH_CONTENT = 1 << 7, FLAG_TRUSTED = 1 << 10, FLAG_OWN_DISPLAY_GROUP = 1 << 11,
             FLAG_ALWAYS_UNLOCKED = 1 << 12, FLAG_TOUCH_FEEDBACK_DISABLED = 1 << 13, FLAG_OWN_FOCUS = 1 << 14;
 
+    // ---------------- 陀螺仪转发 ----------------
+    //  ColorOS 在一个 App 的界面切到最前面时（启动、回到前台），会把这个 App（按 uid）的传感器掐掉约 6 秒
+    //  （SensorServiceExtImpl.notifyApplicationLaunchStage → setSensorInterceptStats，2026-11-16 抓到）。
+    //  GlassDesk 每次回眼镜桌面、开眼镜窗口都是「切到自己的界面」，光标就失灵 6 秒。
+    //  shell 身份不受这个影响：这里替 GlassDesk 读陀螺仪和重力，原样转发过去（oneway binder，200Hz）。
+
+    private android.hardware.SensorManager sensorManager;
+    private android.os.HandlerThread sensorThread;
+    private volatile IBinder sensorSink;
+
+    private final android.hardware.SensorEventListener relay = new android.hardware.SensorEventListener() {
+        @Override public void onSensorChanged(android.hardware.SensorEvent ev) {
+            IBinder sink = sensorSink;
+            if (sink == null) return;
+            Parcel p = Parcel.obtain();
+            try {
+                p.writeInt(ev.sensor.getType());
+                p.writeLong(ev.timestamp);
+                p.writeFloat(ev.values[0]);
+                p.writeFloat(ev.values[1]);
+                p.writeFloat(ev.values[2]);
+                sink.transact(SENSOR_EVENT, p, null, IBinder.FLAG_ONEWAY);
+            } catch (Exception e) {
+                sensorSink = null;                       // GlassDesk 那头没了
+            } finally {
+                p.recycle();
+            }
+        }
+        @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) { }
+    };
+
+    /** SystemSensorManager 要的 context：包名、ApplicationInfo、设备 id 这几样 */
+    private static final class SensorContext extends ContextWrapper {
+        SensorContext() { super(null); }
+        @Override public String getPackageName() { return "com.android.shell"; }
+        @Override public String getOpPackageName() { return "com.android.shell"; }
+        @Override public String getAttributionTag() { return null; }
+        @Override public int getDeviceId() { return 0; }
+        @Override public Context getApplicationContext() { return this; }
+        @Override public Object getSystemService(String name) { return null; }
+        // ColorOS 的 SystemSensorManagerExtImpl 每个事件都要看一眼 getResources()（小窗模式拦方向传感器），给系统的
+        @Override public android.content.res.Resources getResources() { return android.content.res.Resources.getSystem(); }
+        @Override public ClassLoader getClassLoader() { return ShellServer.class.getClassLoader(); }
+        @Override public int checkSelfPermission(String permission) { return android.content.pm.PackageManager.PERMISSION_GRANTED; }
+        @Override public AttributionSource getAttributionSource() {
+            return new AttributionSource.Builder(android.os.Process.myUid()).setPackageName("com.android.shell").build();
+        }
+        @Override public android.content.pm.ApplicationInfo getApplicationInfo() {
+            android.content.pm.ApplicationInfo ai = new android.content.pm.ApplicationInfo();
+            ai.packageName = "com.android.shell";
+            ai.uid = android.os.Process.myUid();
+            ai.targetSdkVersion = 35;
+            return ai;
+        }
+    }
+
+    private boolean startSensors(IBinder sink, int gyroUs) {
+        stopSensors();
+        try {
+            if (sensorManager == null) {
+                sensorThread = new android.os.HandlerThread("glassdesk-sensors");
+                sensorThread.start();
+                java.lang.reflect.Constructor<?> c = Class.forName("android.hardware.SystemSensorManager")
+                        .getDeclaredConstructor(Context.class, Looper.class);
+                c.setAccessible(true);
+                sensorManager = (android.hardware.SensorManager) c.newInstance(new SensorContext(), sensorThread.getLooper());
+            }
+            android.hardware.Sensor g = sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE);
+            android.hardware.Sensor gr = sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY);
+            if (g == null) return false;
+            sensorSink = sink;
+            android.os.Handler hh = new android.os.Handler(sensorThread.getLooper());
+            boolean ok = sensorManager.registerListener(relay, g, gyroUs, hh);
+            if (gr != null) sensorManager.registerListener(relay, gr, android.hardware.SensorManager.SENSOR_DELAY_UI, hh);
+            Log.i(TAG, "sensor relay " + (ok ? "on" : "failed") + " " + gyroUs + "us");
+            return ok;
+        } catch (Throwable t) {
+            Log.w(TAG, "sensor relay failed", t);
+            sensorSink = null;
+            return false;
+        }
+    }
+
+    private void stopSensors() {
+        sensorSink = null;
+        if (sensorManager != null) {
+            try { sensorManager.unregisterListener(relay); } catch (Throwable ignored) { }
+        }
+    }
+
     /** DisplayManagerGlobal 只用 context 取包名 */
     private static final class ShellContext extends ContextWrapper {
         ShellContext() { super(null); }
@@ -174,8 +266,12 @@ public final class ShellServer extends Binder {
 
     private int createDisplay(String name, int w, int h, int dpi, Surface surface) {
         try {
+            // 不要 OWN_DISPLAY_GROUP（和只在它上面才有效的 ALWAYS_UNLOCKED）：自成一组就有自己的息屏计时，
+            // 注入的点击不算「有人在用」，到了系统息屏时间（30 秒）这块屏就被关掉，窗口整块变黑
+            // （2026-11-16 抓到：建屏后正好 30 秒 DisplayPowerState[display=虚拟屏] → OFF）。
+            // 跟手机一组：手机在眼镜模式里一直亮着（黑屏层 KEEP_SCREEN_ON），这块屏就一直开着；手机锁了它也跟着关。
             int flags = FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH | FLAG_ROTATES_WITH_CONTENT | FLAG_TRUSTED
-                    | FLAG_OWN_DISPLAY_GROUP | FLAG_ALWAYS_UNLOCKED | FLAG_TOUCH_FEEDBACK_DISABLED | FLAG_OWN_FOCUS;
+                    | FLAG_TOUCH_FEEDBACK_DISABLED | FLAG_OWN_FOCUS;
             VirtualDisplayConfig cfg = new VirtualDisplayConfig.Builder(name, w, h, dpi).setFlags(flags).setSurface(surface).build();
             Class<?> g = Class.forName("android.hardware.display.DisplayManagerGlobal");
             Object dmg = g.getMethod("getInstance").invoke(null);
@@ -298,6 +394,16 @@ public final class ShellServer extends Binder {
                 int prev = setDisplayMode(id, mode);
                 reply.writeNoException();
                 reply.writeInt(prev);
+                return true;
+            }
+            case SENSORS: {
+                IBinder sink = data.readInt() != 0 ? data.readStrongBinder() : null;
+                int us = data.readInt();
+                boolean ok;
+                if (sink != null) ok = startSensors(sink, us);
+                else { stopSensors(); ok = true; }
+                reply.writeNoException();
+                reply.writeInt(ok ? 1 : 0);
                 return true;
             }
             case IME_POLICY: {

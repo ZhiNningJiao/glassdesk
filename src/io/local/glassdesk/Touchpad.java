@@ -579,6 +579,47 @@ final class Touchpad {
     private boolean fInit;
     private long lastPlaceMs;
 
+    // ---------------- 地铁上点得准：按下锁光标 + 回退到按下前 ----------------
+    //  车一晃，按着的时候光标跟着动，鼠标键按着就成了「拖」，App 当成滑动、点不中（小输入框、小按钮最明显）；
+    //  手指敲手机那一下也会把手机碰歪，光标在按下的瞬间跳一下。所以在陀螺仪模式的点击区：
+    //   - 按下时光标退回到 REWIND_MS 之前的位置（敲击前还没被碰歪的地方）再按下；
+    //   - 按着期间光标锁住不动，转手机的量先攒着；攒够 DRAG_UNLOCK 像素、而且按了 DRAG_UNLOCK_MS 以上，
+    //     才算真想拖，解锁并接着拖（拖拽 / 选字 / 转 3D 视角照样能用）；
+    //   - 手指在手机上滑的量没到 TAP_SLOP 也不动光标（手指在玻璃上的微滑）。
+    static final long REWIND_MS = 70;
+    static final float DRAG_UNLOCK = 48f;           // 眼镜像素
+    static final long DRAG_UNLOCK_MS = 220;
+    private boolean clickLock;
+    private float lockDx, lockDy;
+    private final float[] histX = new float[48], histY = new float[48];
+    private final long[] histT = new long[48];
+    private int histN;
+
+    private void recordPointer(long now) {
+        int i = histN % histX.length;
+        histX[i] = px;
+        histY[i] = py;
+        histT[i] = now;
+        histN++;
+    }
+
+    /** 光标退回到 ms 毫秒前的位置（找不到那么早的记录就不动） */
+    private void rewindPointer(long now, long ms) {
+        int n = Math.min(histN, histX.length);
+        for (int k = 1; k <= n; k++) {
+            int i = (histN - k) % histX.length;
+            if (now - histT[i] > 400) break;
+            if (now - histT[i] >= ms) {
+                if (Math.abs(histX[i] - px) + Math.abs(histY[i] - py) > 0.5f) {
+                    px = histX[i];
+                    py = histY[i];
+                    placePointer();
+                }
+                return;
+            }
+        }
+    }
+
     private static float alpha(float cutoffHz, float dt) {
         float tau = (float) (1.0 / (2 * Math.PI * cutoffHz));
         return 1f / (1f + tau / dt);
@@ -587,23 +628,65 @@ final class Touchpad {
     boolean gyroOn = true;
     private android.hardware.SensorManager sm;
     private final float[] grav = {0, 9.8f, 0};
-    private long lastGyroNs;
-
+    private long lastGyroNs, lastLagLog;
     private final android.hardware.SensorEventListener gyro = new android.hardware.SensorEventListener() {
         @Override public void onSensorChanged(android.hardware.SensorEvent ev) {
-            if (ev.sensor.getType() == android.hardware.Sensor.TYPE_GRAVITY) {
-                System.arraycopy(ev.values, 0, grav, 0, 3);
+            onSensor(ev.sensor.getType(), ev.timestamp, ev.values[0], ev.values[1], ev.values[2], false);
+        }
+        @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) { }
+    };
+
+    /**
+     * 小服务（shell 身份）转发来的陀螺仪/重力。ColorOS 每次切到 GlassDesk 自己的界面（回眼镜桌面、开眼镜窗口）
+     * 都会掐掉本 App 的传感器约 6 秒，shell 那份不受影响。两路是同一个传感器、同样的时间戳，
+     * 谁先到用谁（onSensor 里时间戳不比上一个新的直接丢掉），平时就是两路互为备份。
+     */
+    private final android.os.Binder sensorSink = new android.os.Binder() {
+        @Override protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags) {
+            if (code != ShellServer.SENSOR_EVENT) return false;
+            if (android.os.Binder.getCallingUid() != android.os.Process.SHELL_UID) return false;
+            int type = data.readInt();
+            long ts = data.readLong();
+            float x = data.readFloat(), y = data.readFloat(), z = data.readFloat();
+            h.post(() -> onSensor(type, ts, x, y, z, true));
+            return true;
+        }
+    };
+    private boolean relayOn;
+
+    /** 调试：两路各用上了多少个陀螺仪事件（GYROSTAT 广播打出来并清零） */
+    private int usedLocal, usedRemote;
+
+    String gyroStats() {
+        String r = "陀螺仪事件 本机 " + usedLocal + " / 小服务 " + usedRemote + " 转发" + (relayOn ? "开" : "关");
+        usedLocal = usedRemote = 0;
+        return r;
+    }
+
+    private void onSensor(int type, long ts, float x0, float y0, float z0, boolean remote) {
+        {
+            if (type == android.hardware.Sensor.TYPE_GRAVITY) {
+                grav[0] = x0; grav[1] = y0; grav[2] = z0;
                 return;
             }
+            if (type != android.hardware.Sensor.TYPE_GYROSCOPE) return;
+            if (ts <= lastGyroNs) return;                // 另一路已经送过这一个（或更新的）了
+            if (remote) usedRemote++; else usedLocal++;
             long last = lastGyroNs;
-            lastGyroNs = ev.timestamp;
+            lastGyroNs = ts;
+            lastGyroAt = SystemClock.uptimeMillis();
+            long lagMs = (SystemClock.elapsedRealtimeNanos() - ts) / 1_000_000;
+            if (lagMs > 80 && SystemClock.uptimeMillis() - lastLagLog > 500) {
+                lastLagLog = SystemClock.uptimeMillis();
+                Log.w(TAG, "gyro lag " + lagMs + "ms（主线程被占着）");
+            }
             if (last == 0 || !gyroOn) return;
-            float dt = (ev.timestamp - last) / 1e9f;
+            float dt = (ts - last) / 1e9f;
             if (dt <= 0 || dt > 0.1f) return;
             if (maxFingers >= 2) return;                    // 多指手势时不动光标
             float gn = (float) Math.sqrt(grav[0] * grav[0] + grav[1] * grav[1] + grav[2] * grav[2]);
             if (gn < 1) return;
-            float wx = ev.values[0], wy = ev.values[1], wz = ev.values[2];
+            float wx = x0, wy = y0, wz = z0;
             float yaw = (wx * grav[0] + wy * grav[1] + wz * grav[2]) / gn;   // 绕竖直轴
             float pitch = wx;                                                // 绕手机 X 轴
             // 按速度自适应的低通（1€ 滤波的思路）：慢 → 截止频率低、平滑强（手抖、车晃 5~12Hz 被滤掉）；
@@ -620,20 +703,60 @@ final class Touchpad {
             float nx = clamp(px - fYaw * k * dt * GYRO_GAIN, 0, screenW - 1);
             float ny = clamp(py - fPitch * k * dt * GYRO_GAIN, 0, screenH - 1);
             if (Math.abs(nx - px) < 0.01f && Math.abs(ny - py) < 0.01f) return;
+            long now = SystemClock.uptimeMillis();
+            if (clickLock) {
+                lockDx += nx - px;
+                lockDy += ny - py;
+                if (Math.hypot(lockDx, lockDy) < DRAG_UNLOCK || now - btnDownAt < DRAG_UNLOCK_MS) return;
+                clickLock = false;                            // 真在转手机：解锁，从锁住的地方接着拖
+                nx = clamp(px + lockDx, 0, screenW - 1);
+                ny = clamp(py + lockDy, 0, screenH - 1);
+                Log.i(TAG, "click lock → drag");
+            }
             px = nx;
             py = ny;
-            long now = SystemClock.uptimeMillis();
+            if (!btnDown) recordPointer(now);
             if (now - lastPlaceMs < 7) return;               // 200Hz 的传感器，画光标 ~140Hz 就够
             lastPlaceMs = now;
             placePointer();
             if (holding && !scrolling) { hx = px; hy = py; pumpHold(); }
         }
-        @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) { }
+    }
+
+    /**
+     * 陀螺仪断流：ColorOS 在 GlassDesk 自己的界面切到最前面（回眼镜桌面、开眼镜窗口）时，按 uid 掐掉传感器约 6 秒
+     * （SensorServiceExtImpl.setSensorInterceptStats；重新注册、降采样率、moveTaskToFront 都绕不过去，2026-11-16 试过）。
+     * 绕法：shell 小服务也读一份转发过来（见 sensorSink）。
+     */
+    private long lastGyroAt;
+    private final Runnable gyroWatch = new Runnable() {
+        @Override public void run() {
+            // 小服务在跑就让它也转发一份陀螺仪（小服务重启过要重新开）
+            boolean alive = Server.alive();
+            if (!alive) relayOn = false;
+            if (alive && relayOn && !gyroOn) {             // 切到触控板模式：不用陀螺仪了，转发也停
+                relayOn = false;
+                new Thread(() -> Server.sensors(null, 0), "glassdesk-relay").start();
+            }
+            if (alive && !relayOn && gyroOn) {
+                relayOn = true;
+                new Thread(() -> {
+                    boolean ok = Server.sensors(sensorSink, gyroUs);
+                    Log.i(TAG, "shell 转发陀螺仪 " + (ok ? "开了" : "没开成"));
+                    if (!ok) h.post(() -> relayOn = false);
+                }, "glassdesk-relay").start();
+            }
+            h.postDelayed(this, 1000);
+        }
     };
+
+    private final int gyroUs = 5000;
 
     private void startGyro() {
         sm = svc.getSystemService(android.hardware.SensorManager.class);
         if (sm == null) return;
+        h.removeCallbacks(gyroWatch);
+        h.postDelayed(gyroWatch, 1000);
         android.hardware.Sensor g = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE);
         android.hardware.Sensor gr = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY);
         if (g != null) sm.registerListener(gyro, g, 5000, h);        // 200Hz：滤波和光标都更顺（不需要高采样率权限）
@@ -730,6 +853,8 @@ final class Touchpad {
             } else {
                 Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_BUTTON_RELEASE, px, py, 0, 0, 0, t);
                 Server.inject(displayId, ShellServer.KIND_MOUSE, MotionEvent.ACTION_UP, px, py, 0, 0, 0, t);
+                // 一次干脆的点击：要是点在输入框边上差一点（没点中），GlassService 会帮忙补点进去
+                if (!moved && heldMs < 600 && !assisting) svc.assistEditClick(Math.round(px), Math.round(py));
             }
             setPressedLook(false);
             lastHover = 0;
@@ -820,6 +945,22 @@ final class Touchpad {
         }, 60);
     }
 
+    private boolean assisting;
+
+    /** GlassService 补的那一下点击：光标吸到输入框里再点一次（手指还按着、正在拖的时候不补） */
+    void assistClick(float x, float y) {
+        if (btnDown || !mouse()) return;
+        assisting = true;
+        moveTo(x, y);
+        lastHover = 0;
+        hover();
+        h.postDelayed(() -> {
+            if (btnDown) { assisting = false; return; }
+            pressLeft();
+            h.postDelayed(() -> { releaseLeft(false, 60, false); assisting = false; }, 60);
+        }, 40);
+    }
+
     /** 调试：直接把光标放到某处 */
     void moveTo(float x, float y) {
         px = clamp(x, 0, screenW - 1);
@@ -841,6 +982,7 @@ final class Touchpad {
             pill = null;
         }
         if (sm != null) sm.unregisterListener(gyro);
+        if (relayOn) { relayOn = false; new Thread(() -> Server.sensors(null, 0), "glassdesk-relay").start(); }
         h.removeCallbacksAndMessages(null);
         if (pointer != null && pointerWm != null) {
             try { pointerWm.removeView(pointer); } catch (Exception ignored) { }
@@ -927,6 +1069,9 @@ final class Touchpad {
             switch (zone) {
                 case Z_CLICK:
                     haptic(HapticFeedbackConstants.VIRTUAL_KEY);
+                    rewindPointer(now, REWIND_MS);
+                    clickLock = true;
+                    lockDx = lockDy = 0;
                     pressLeft();
                     break;
                 case Z_RECENTER:
@@ -941,6 +1086,7 @@ final class Touchpad {
         if (zone == Z_NONE) return false;
         if (a == MotionEvent.ACTION_POINTER_DOWN) {
             // 第二根手指：这一下的分区动作作废，按多指手势处理（双指滑 = 滚轮，双指点 = 返回，捏合 = 缩放）
+            clickLock = false;
             if (zone == Z_CLICK) releaseLeft(true, now - downTime, true);
             zone = Z_NONE;
             if (zoneView != null) zoneView.press(Z_NONE);
@@ -952,7 +1098,13 @@ final class Touchpad {
             lastY = e.getY();
             totalMove += Math.abs(dx) + Math.abs(dy);
             if (zone == Z_CLICK) {
-                // 按着再滑手指 = 用手指拖（比转手机细），和按着转手机是一回事
+                // 按着再滑手指 = 用手指拖（比转手机细），和按着转手机是一回事；手指的微滑（没过 TAP_SLOP）不算
+                if (clickLock && totalMove < TAP_SLOP) return true;
+                if (clickLock) {
+                    clickLock = false;
+                    px = clamp(px + lockDx, 0, screenW - 1);
+                    py = clamp(py + lockDy, 0, screenH - 1);
+                }
                 px = clamp(px + dx * DRAG_GAIN, 0, screenW - 1);
                 py = clamp(py + dy * DRAG_GAIN, 0, screenH - 1);
                 placePointer();
@@ -970,7 +1122,13 @@ final class Touchpad {
             boolean tap = a == MotionEvent.ACTION_UP && totalMove < TAP_SLOP * 2 && dt < 600;
             switch (zone) {
                 case Z_CLICK:
-                    releaseLeft(a == MotionEvent.ACTION_CANCEL, dt, totalMove >= TAP_SLOP);
+                    boolean wasLocked = clickLock;
+                    clickLock = false;
+                    releaseLeft(a == MotionEvent.ACTION_CANCEL, dt, !wasLocked);
+                    if (wasLocked && (lockDx != 0 || lockDy != 0)) {
+                        // 按着时攒下的晃动不追加给光标：点完光标留在点的地方，不会「啪」地跳走
+                        lockDx = lockDy = 0;
+                    }
                     break;
                 case Z_EDGE_L:
                 case Z_EDGE_R:
@@ -1007,6 +1165,7 @@ final class Touchpad {
     void recenter() {
         px = screenW / 2f;
         py = screenH / 2f;
+        histN = 0;                                      // 复位前的位置作废，紧接着点也不会被「回退」到复位前
         placePointer();
         showHint("已复位");
         Log.i(TAG, "recenter");
