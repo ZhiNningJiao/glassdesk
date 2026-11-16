@@ -257,13 +257,19 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
 
     /** 返回 → 虚拟屏上 App 的返回（App 自己退到底了也不关这个窗口；关窗口用标题栏的 ✕） */
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BACK && displayId >= 0) { Server.key(displayId, KeyEvent.KEYCODE_BACK); return true; }
+        if (keyCode == KeyEvent.KEYCODE_BACK && displayId >= 0) { sendBack(); return true; }
         return super.onKeyDown(keyCode, event);
     }
 
     @Override public void onBackPressed() {
-        if (displayId >= 0) Server.key(displayId, KeyEvent.KEYCODE_BACK);
+        if (displayId >= 0) sendBack();
         else super.onBackPressed();
+    }
+
+    private void sendBack() {
+        Server.key(displayId, KeyEvent.KEYCODE_BACK);
+        GlassService s = GlassService.instance;
+        if (s != null) s.afterWindowBack(this);
     }
 
     // ---------------- 收尾 ----------------

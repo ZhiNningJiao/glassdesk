@@ -63,10 +63,15 @@ final class HomeView {
     void refreshStatus(String text) { if (status != null) status.setText(text); }
 
     /** 重建主页；翻到的位置保留 */
-    void build(JSONObject home, Map<String, List<String>> folders, String statusText, int unread, String cursorMode) {
-        int keepX = pager == null ? 0 : pager.getScrollX();
+    void build(JSONObject home, Map<String, List<String>> folders, String statusText, int unread, String cursorMode, boolean work) {
+        int keepX = pager == null || work != lastWork ? 0 : pager.getScrollX();
+        lastWork = work;
         root.removeAllViews();
         folderLayer = null;
+        // 两个模式一眼分得出来：工作模式偏蓝
+        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, work
+                ? new int[]{0xFF14385C, 0xFF0D1C2E, 0xFF060B12}
+                : new int[]{0xFF23324A, 0xFF121822, 0xFF07090D}));
         int cols = Math.max(1, home.optInt("cols", 4)), rows = Math.max(1, home.optInt("rows", 6));
         JSONArray pages = home.optJSONArray("pages");
         if (pages == null) pages = new JSONArray();
@@ -80,8 +85,9 @@ final class HomeView {
         int icon = Math.min(dp(60), cellH - dp(46));
         int panelW = cols * cellW, gap = dp(48);
         pageStride = panelW + gap;
-        List<String> bench = a.workbench();
+        List<String> bench = work ? new ArrayList<>() : a.workbench();
         int extra = bench.isEmpty() ? 0 : 1;               // 最前面多一页「常用工作台」
+        if (work) pages = new JSONArray();                 // 工作桌面：不摆手机桌面那几页
         pageCount = pages.length() + extra;
 
         LinearLayout col = new LinearLayout(a);
@@ -97,7 +103,7 @@ final class HomeView {
         top.addView(chip("🔔 通知" + (unread > 0 ? " " + unread : ""), () -> a.openCategory(LauncherActivity.NOTIF)));
         top.addView(chip("▦ 全部应用", () -> a.openCategory("全部")));
         top.addView(chip(cursorMode, a::toggleCursorMode));
-        top.addView(chip("💼 工作模式", a::workMode));
+        top.addView(modeChip(work));
         top.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1));
         android.widget.TextClock clock = new android.widget.TextClock(a);
         clock.setFormat24Hour("HH:mm");
@@ -122,7 +128,7 @@ final class HomeView {
         LinearLayout strip = new LinearLayout(a);
         strip.setOrientation(LinearLayout.HORIZONTAL);
         strip.setPadding(dp(56), dp(6), dp(56), 0);
-        if (extra == 1) strip.addView(benchPanel(bench, folders, cols, rows, cellW, cellH, icon), new LinearLayout.LayoutParams(panelW, rows * cellH));
+        if (extra == 1) strip.addView(benchPanel("常用工作台", bench, folders, cols, rows, cellW, cellH, icon), new LinearLayout.LayoutParams(panelW, rows * cellH));
         for (int p = 0; p < pages.length(); p++) {
             FrameLayout panel = new FrameLayout(a);
             JSONArray items = pages.optJSONArray(p);
@@ -151,10 +157,20 @@ final class HomeView {
             if (p + extra > 0) plp.leftMargin = gap;
             strip.addView(panel, plp);
         }
-        pager.addView(strip);
-        pagesArea.addView(pager, new FrameLayout.LayoutParams(-1, -1));
-        pagesArea.addView(arrow("‹", -1), new FrameLayout.LayoutParams(dp(44), dp(120), Gravity.START | Gravity.CENTER_VERTICAL));
-        pagesArea.addView(arrow("›", 1), new FrameLayout.LayoutParams(dp(44), dp(120), Gravity.END | Gravity.CENTER_VERTICAL));
+        if (work) {
+            // 工作桌面：一块居中的面板，工作 App 排满（一行最多 7 个）
+            List<String> apps = a.workApps();
+            int wc = Math.max(4, Math.min(7, apps.size()));
+            int wr = Math.min(rows, 1 + (apps.size() + wc - 1) / wc);
+            pagesArea.addView(benchPanel("💼 工作模式", apps, folders, wc, wr, cellW, cellH, icon),
+                    new FrameLayout.LayoutParams(wc * cellW, wr * cellH + dp(8), Gravity.CENTER));
+            pageCount = 0;
+        } else {
+            pager.addView(strip);
+            pagesArea.addView(pager, new FrameLayout.LayoutParams(-1, -1));
+            pagesArea.addView(arrow("‹", -1), new FrameLayout.LayoutParams(dp(44), dp(120), Gravity.START | Gravity.CENTER_VERTICAL));
+            pagesArea.addView(arrow("›", 1), new FrameLayout.LayoutParams(dp(44), dp(120), Gravity.END | Gravity.CENTER_VERTICAL));
+        }
         col.addView(pagesArea, new LinearLayout.LayoutParams(-1, 0, 1));
 
         // ---- 页码点 ----
@@ -208,7 +224,7 @@ final class HomeView {
         dockRow.addView(dock, new LinearLayout.LayoutParams(-2, -2));
         col.addView(dockRow, new LinearLayout.LayoutParams(-1, dockH));
 
-        if (pages.length() == 0) {
+        if (pages.length() == 0 && !work) {
             TextView hint = new TextView(a);
             hint.setText("还没读到手机桌面：在手机上回到桌面停一下，就会照着摆过来");
             hint.setTextColor(DIM);
@@ -282,7 +298,20 @@ final class HomeView {
      * 「常用工作台」：GlassDesk 自己加的第一页（手机桌面上没有），放你在眼镜上最常用的几个 App。
      * 和后面照手机摆的页一样大、一样翻；用一块浅色底板和标题区分开。
      */
-    private View benchPanel(List<String> apps, Map<String, List<String>> folders, int cols, int rows, int cellW, int cellH, int icon) {
+    private boolean lastWork;
+
+    /** 顶栏的模式开关：显示现在是哪个模式，点一下切到另一个 */
+    private View modeChip(boolean work) {
+        TextView t = (TextView) chip(work ? "💼 工作模式 · 点这里回通用" : "🏠 通用模式 · 点这里切工作", a::toggleWorkMode);
+        GradientDrawable g = new GradientDrawable();
+        g.setCornerRadius(dp(16));
+        g.setColor(work ? 0x664A8BEF : 0x26FFFFFF);
+        if (work) g.setStroke(Math.max(1, dp(1)), 0xAA8AB4F8);
+        t.setBackground(g);
+        return t;
+    }
+
+    private View benchPanel(String titleText, List<String> apps, Map<String, List<String>> folders, int cols, int rows, int cellW, int cellH, int icon) {
         FrameLayout panel = new FrameLayout(a);
         int usedRows = 1 + (apps.size() + cols - 1) / cols;
         View card = new View(a);
@@ -293,7 +322,7 @@ final class HomeView {
         card.setBackground(bg);
         panel.addView(card, new FrameLayout.LayoutParams(cols * cellW, Math.min(rows, usedRows) * cellH + dp(8)));
         TextView title = new TextView(a);
-        title.setText("常用工作台");
+        title.setText(titleText);
         title.setTextSize(20);
         title.setTextColor(TXT);
         title.setGravity(Gravity.CENTER_VERTICAL);

@@ -227,7 +227,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if ("io.local.glassdesk.CLICK".equals(a)) {
                 if (touchpad != null) touchpad.debugClick(i.getIntExtra("x", 960), i.getIntExtra("y", 540), i.getIntExtra("ms", 80));
             } else if ("io.local.glassdesk.WORK".equals(a)) {
-                enterWorkMode();
+                setWorkMode(i.getBooleanExtra("on", !workMode()));
             } else if (ACTION_POINTER.equals(a)) {
                 if (touchpad != null) touchpad.moveTo(i.getIntExtra("x", 960), i.getIntExtra("y", 540));
             }
@@ -474,16 +474,28 @@ public class GlassService extends AccessibilityService implements DisplayManager
         for (int i = 0; i < cc && i < 200; i++) findEditNear(n.getChild(i), x, y, hit, depth + 1, snap);
     }
 
-    // ---------------- 工作模式：飞连连上 + Slack / Linear / 飞书 开在眼镜上 ----------------
-    //  顶栏和眼镜桌面上的「💼 工作」。一点：
-    //   1. 飞连没连就连上（增强模式下点飞连自己的下拉快捷开关；没有增强模式就把飞连开到眼镜上让你点）；
-    //   2. 依次把 Slack、Linear、飞书开到眼镜上（都进任务栏），飞书留在最前面。
+    // ---------------- 工作模式（和「通用模式」二选一的开关） ----------------
+    //  眼镜顶栏的「🏠 通用 / 💼 工作中」、眼镜桌面顶上的同一个开关，点一下切换，记住（插拔眼镜也不变）。
+    //  工作模式：眼镜桌面换成「工作桌面」（飞书、Slack、Linear、GitHub……，prefs work_apps 可改），
+    //  App 里一路返回到底就回到它；切进来时飞连没连就连上。
+    //  切回通用：桌面回到照手机摆的那套（带「常用工作台」）。飞连不动，要断在飞连里断。
 
     static final String CORPLINK = "com.volcengine.corplink";
     static final String CORPLINK_TILE = CORPLINK + "/com.bytedance.topgo.widget.QSTileService";
-    /** 按这个顺序开，最后一个留在最前面 */
-    static final String[] WORK_APPS = {"com.Slack", "app.linear", "com.ss.android.lark"};
     private boolean workBusy;
+
+    boolean workMode() { return prefs().getBoolean("work_mode", false); }
+
+    void toggleWorkMode() { setWorkMode(!workMode()); }
+
+    void setWorkMode(boolean on) {
+        prefs().edit().putBoolean("work_mode", on).apply();
+        logEvent(on ? "切到工作模式" : "切到通用模式");
+        if (touchpad != null) touchpad.updatePill();
+        openLauncherOn(null);                            // 桌面马上换过来
+        workHint(on ? "💼 工作模式" : "🏠 通用模式");
+        if (on) connectCorplink();
+    }
 
     /** 现在有没有 VPN 连着（不分是谁的） */
     private boolean vpnUp() {
@@ -509,15 +521,17 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     private void workHint(String s) { h.post(() -> { if (touchpad != null) touchpad.showHint(s); }); }
 
-    void enterWorkMode() {
-        if (glassesId == -1 || exited() || workBusy) return;
+    /**
+     * 飞连没连就连上：增强模式下点飞连自己的下拉快捷开关（和手点一样，2026-11-16 实测约 3 秒连上、不弹登录）；
+     * 没有增强模式、或者连不上（要登录/验证），把飞连开到眼镜上让你点。
+     */
+    private void connectCorplink() {
+        if (workBusy) return;
         workBusy = true;
-        logEvent("工作模式");
-        workHint("工作模式：连飞连，打开 Slack / Linear / 飞书…");
         new Thread(() -> {
-            String vpn;
             try {
                 boolean up = corplinkUp();
+                String vpn;
                 if (up) vpn = "飞连已连着";
                 else if (Shell.ready()) {
                     Shell.run("cmd statusbar click-tile " + CORPLINK_TILE);
@@ -530,7 +544,12 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 } else vpn = "飞连没连";
                 boolean ok = up;
                 logEvent("工作模式：" + vpn);
-                h.post(() -> openWorkApps(0, ok, vpn));
+                h.post(() -> {
+                    workBusy = false;
+                    if (ok) { workHint("💼 工作模式 · " + vpn); return; }
+                    workHint(vpn + "：在飞连里点一下连接");
+                    if (getPackageManager().getLaunchIntentForPackage(CORPLINK) != null) bringToFront(CORPLINK);
+                });
             } catch (Throwable t) {
                 workBusy = false;
                 reportCaught("work", t);
@@ -538,18 +557,21 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }, "glassdesk-work").start();
     }
 
-    private void openWorkApps(int i, boolean vpnOk, String vpn) {
-        if (glassesId == -1 || exited()) { workBusy = false; return; }
-        if (i < WORK_APPS.length) {
-            if (getPackageManager().getLaunchIntentForPackage(WORK_APPS[i]) != null) bringToFront(WORK_APPS[i]);
-            h.postDelayed(() -> openWorkApps(i + 1, vpnOk, vpn), i + 1 < WORK_APPS.length ? 1800 : 1200);
-            return;
-        }
-        workBusy = false;
-        if (vpnOk) { workHint("工作模式 · " + vpn + " · Slack / Linear / 飞书 在任务栏"); return; }
-        // 飞连连不上（没有增强模式，或者它要你登录/验证）：开到眼镜上让你点一下
-        workHint(vpn + "：在飞连里点一下连接，再从任务栏回飞书");
-        if (getPackageManager().getLaunchIntentForPackage(CORPLINK) != null) bringToFront(CORPLINK);
+    // ---------------- 眼镜窗口里返回到底：关窗口回眼镜桌面 ----------------
+    //  窗口里的 App（飞书、微信）退到最底层后，虚拟屏上露出的是它自己的空桌面。返回键之后看一眼：
+    //  App 的窗口不在了，就关掉眼镜窗口、回到眼镜桌面（工作模式下就是工作桌面），和普通 App 返回到底一样。
+
+    void afterWindowBack(AppWindowActivity w) {
+        h.postDelayed(() -> {
+            if (AppWindowActivity.instance != w || w.displayId() < 0 || w.isFinishing()) return;
+            List<AccessibilityWindowInfo> wins = getWindowsOnAllDisplays().get(w.displayId());
+            if (wins != null) for (AccessibilityWindowInfo x : wins) {
+                if (x.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.pkg() != null && w.pkg().equals(pkgOf(x))) return;
+            }
+            Log.i(TAG, "眼镜窗口里 " + w.pkg() + " 退到底了 → 关窗口回眼镜桌面");
+            w.finishAndRemoveTask();
+            openLauncherOn(null);
+        }, 700);
     }
 
     String appLabel(String pkg) {

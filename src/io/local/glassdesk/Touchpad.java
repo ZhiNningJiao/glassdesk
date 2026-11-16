@@ -303,7 +303,7 @@ final class Touchpad {
     }
 
     // ---------------- 眼镜顶栏：平时藏着，光标碰到最顶边才滑出来（和底部任务栏一样） ----------------
-    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [💼 工作] [时间 电量] | 某 App [📲 加入映射] [✕ 关闭]，用光标点
+    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [🏠 通用 / 💼 工作中] [时间 电量] | 某 App [📲 加入映射] [✕ 关闭]，用光标点
     //  后面三个只在眼镜最上层是普通 App 时出现：
     //   - 加入映射：看着不对劲（字被切掉之类）就点，加进映射名单、马上改到手机主屏上跑；
     //     成对的「移出映射」在映射时手机上 👓 悬浮球面板的第一行（映射时眼镜上没有光标，点的是手机）；
@@ -380,13 +380,12 @@ final class Touchpad {
             pillPhone.setPadding(ph, pv, ph, pv);
             pillPhone.setText("📱 手机");
             pillPhone.setOnClickListener(v -> svc.openMirrored(null, null));
-            // 工作模式：飞连连上 + Slack / Linear / 飞书 开到眼镜上
+            // 通用 / 工作模式开关
             pillWork = new android.widget.TextView(wc);
             pillWork.setTextColor(Color.WHITE);
             pillWork.setTextSize(13);
             pillWork.setPadding(ph, pv, ph, pv);
-            pillWork.setText("💼 工作");
-            pillWork.setOnClickListener(v -> { setPillShown(false); svc.enterWorkMode(); });
+            pillWork.setOnClickListener(v -> { setPillShown(false); svc.toggleWorkMode(); });
             pillStatus = new android.widget.TextView(wc);
             pillStatus.setTextColor(0xFFB8C0CC);
             pillStatus.setTextSize(13);
@@ -439,6 +438,9 @@ final class Touchpad {
     void updatePill() {
         if (pillMode == null) return;
         pillMode.setText(gyroOn ? "🎯 陀螺仪" : "👆 触控板");
+        boolean work = svc.workMode();
+        pillWork.setText(work ? "💼 工作中" : "🏠 通用");
+        pillWork.setTextColor(work ? 0xFF8AB4F8 : Color.WHITE);
         int n = Notifs.unread();
         pillBell.setText(n > 0 ? "🔔 " + n : "🔔");
         int bat = -1;

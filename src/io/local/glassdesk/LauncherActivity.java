@@ -248,7 +248,24 @@ public class LauncherActivity extends Activity {
         return out;
     }
 
-    void workMode() { GlassService s = GlassService.instance; if (s != null) s.enterWorkMode(); }
+    boolean isWorkMode() { GlassService s = GlassService.instance; return s != null && s.workMode(); }
+
+    void toggleWorkMode() { GlassService s = GlassService.instance; if (s != null) s.toggleWorkMode(); }
+
+    /** 工作桌面上的 App（包名，按顺序）；prefs "work_apps" 逗号分隔可改。没装的跳过 */
+    static final String DEFAULT_WORK_APPS = "com.ss.android.lark,com.Slack,app.linear,com.github.android,com.android.chrome,"
+            + "com.anthropic.claude,com.openai.chatgpt,com.figma.mirror,com.google.android.gm,notion.id,md.obsidian,"
+            + "com.microsoft.todos,com.coloros.calendar,com.volcengine.corplink";
+
+    List<String> workApps() {
+        List<String> out = new ArrayList<>();
+        String s = getSharedPreferences("glassdesk", MODE_PRIVATE).getString("work_apps", DEFAULT_WORK_APPS);
+        for (String p : s.split(",")) {
+            p = p.trim();
+            if (!out.contains(p) && findPkg(p) != null) out.add(p);
+        }
+        return out;
+    }
 
     void launchApp(AppEntry e) { launch(e); }
 
@@ -373,10 +390,11 @@ public class LauncherActivity extends Activity {
         boolean home = HOME.equals(current);
         org.json.JSONObject layout = null;
         try { layout = new org.json.JSONObject(getSharedPreferences("glassdesk", MODE_PRIVATE).getString("home", "{}")); } catch (Exception ignored) { }
-        boolean colorOsHome = home && layout != null && layout.optJSONArray("pages") != null && layout.optJSONArray("pages").length() > 0;
+        boolean colorOsHome = home && layout != null && (isWorkMode()
+                || layout.optJSONArray("pages") != null && layout.optJSONArray("pages").length() > 0);
         this.home.root.setVisibility(colorOsHome ? View.VISIBLE : View.GONE);
         listRoot.setVisibility(colorOsHome ? View.GONE : View.VISIBLE);
-        if (colorOsHome) this.home.build(layout, d.folders, statusLine(), Notifs.unread(), cursorModeText());
+        if (colorOsHome) this.home.build(layout, d.folders, statusLine(), Notifs.unread(), cursorModeText(), isWorkMode());
         else this.home.closeFolder();
         dash.setVisibility(home ? View.VISIBLE : View.GONE);
         grid.setVisibility(home ? View.GONE : View.VISIBLE);
