@@ -80,7 +80,9 @@ final class HomeView {
         int icon = Math.min(dp(60), cellH - dp(46));
         int panelW = cols * cellW, gap = dp(48);
         pageStride = panelW + gap;
-        pageCount = pages.length();
+        List<String> bench = a.workbench();
+        int extra = bench.isEmpty() ? 0 : 1;               // 最前面多一页「常用工作台」
+        pageCount = pages.length() + extra;
 
         LinearLayout col = new LinearLayout(a);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -95,6 +97,7 @@ final class HomeView {
         top.addView(chip("🔔 通知" + (unread > 0 ? " " + unread : ""), () -> a.openCategory(LauncherActivity.NOTIF)));
         top.addView(chip("▦ 全部应用", () -> a.openCategory("全部")));
         top.addView(chip(cursorMode, a::toggleCursorMode));
+        top.addView(chip("💼 工作模式", a::workMode));
         top.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1));
         android.widget.TextClock clock = new android.widget.TextClock(a);
         clock.setFormat24Hour("HH:mm");
@@ -119,6 +122,7 @@ final class HomeView {
         LinearLayout strip = new LinearLayout(a);
         strip.setOrientation(LinearLayout.HORIZONTAL);
         strip.setPadding(dp(56), dp(6), dp(56), 0);
+        if (extra == 1) strip.addView(benchPanel(bench, folders, cols, rows, cellW, cellH, icon), new LinearLayout.LayoutParams(panelW, rows * cellH));
         for (int p = 0; p < pages.length(); p++) {
             FrameLayout panel = new FrameLayout(a);
             JSONArray items = pages.optJSONArray(p);
@@ -144,7 +148,7 @@ final class HomeView {
                 panel.addView(v, lp);
             }
             LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(panelW, rows * cellH);
-            if (p > 0) plp.leftMargin = gap;
+            if (p + extra > 0) plp.leftMargin = gap;
             strip.addView(panel, plp);
         }
         pager.addView(strip);
@@ -156,7 +160,7 @@ final class HomeView {
         // ---- 页码点 ----
         dots = new LinearLayout(a);
         dots.setGravity(Gravity.CENTER);
-        for (int p = 0; p < pages.length(); p++) {
+        for (int p = 0; p < pageCount; p++) {
             View d = new View(a);
             int page = p;
             d.setOnClickListener(v -> pager.smoothScrollTo(page * pageStride, 0));
@@ -274,8 +278,43 @@ final class HomeView {
         return tv;
     }
 
-    private View appCell(String name, int icon) {
-        LauncherActivity.AppEntry e = a.findApp(name);
+    /**
+     * 「常用工作台」：GlassDesk 自己加的第一页（手机桌面上没有），放你在眼镜上最常用的几个 App。
+     * 和后面照手机摆的页一样大、一样翻；用一块浅色底板和标题区分开。
+     */
+    private View benchPanel(List<String> apps, Map<String, List<String>> folders, int cols, int rows, int cellW, int cellH, int icon) {
+        FrameLayout panel = new FrameLayout(a);
+        int usedRows = 1 + (apps.size() + cols - 1) / cols;
+        View card = new View(a);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(26));
+        bg.setColor(0x1FFFFFFF);
+        bg.setStroke(Math.max(1, dp(1)), 0x1AFFFFFF);
+        card.setBackground(bg);
+        panel.addView(card, new FrameLayout.LayoutParams(cols * cellW, Math.min(rows, usedRows) * cellH + dp(8)));
+        TextView title = new TextView(a);
+        title.setText("常用工作台");
+        title.setTextSize(20);
+        title.setTextColor(TXT);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(22), 0, 0, 0);
+        panel.addView(title, new FrameLayout.LayoutParams(cols * cellW, cellH));
+        for (int i = 0; i < apps.size() && 1 + i / cols < rows; i++) {
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(cellW, cellH);
+            lp.leftMargin = (i % cols) * cellW;
+            lp.topMargin = (1 + i / cols) * cellH;
+            String it = apps.get(i);
+            View v;
+            if (it.startsWith("folder:")) v = folderCell(it.substring(7), folders.get(it.substring(7)), icon);
+            else { LauncherActivity.AppEntry e = a.findPkg(it); v = appCell(e, e == null ? it : e.label, icon); }
+            panel.addView(v, lp);
+        }
+        return panel;
+    }
+
+    private View appCell(String name, int icon) { return appCell(a.findApp(name), name, icon); }
+
+    private View appCell(LauncherActivity.AppEntry e, String name, int icon) {
         LinearLayout cell = new LinearLayout(a);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);

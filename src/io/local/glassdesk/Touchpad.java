@@ -303,7 +303,7 @@ final class Touchpad {
     }
 
     // ---------------- 眼镜顶栏：平时藏着，光标碰到最顶边才滑出来（和底部任务栏一样） ----------------
-    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [时间 电量] | 某 App [📲 加入映射] [✕ 关闭]，用光标点
+    //  [陀螺仪/触控板] [📱 手机] [🔔 未读] [💼 工作] [时间 电量] | 某 App [📲 加入映射] [✕ 关闭]，用光标点
     //  后面三个只在眼镜最上层是普通 App 时出现：
     //   - 加入映射：看着不对劲（字被切掉之类）就点，加进映射名单、马上改到手机主屏上跑；
     //     成对的「移出映射」在映射时手机上 👓 悬浮球面板的第一行（映射时眼镜上没有光标，点的是手机）；
@@ -311,7 +311,7 @@ final class Touchpad {
 
     static final long PILL_REVEAL_MS = 120, PILL_HIDE_MS = 450;
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell, pillPhone, pillStatus, pillApp, pillMirror, pillClose;
+    private android.widget.TextView pillMode, pillBell, pillPhone, pillWork, pillStatus, pillApp, pillMirror, pillClose;
     private String pillAppPkg;
     private WindowManager pillWm;
     private WindowManager.LayoutParams pillLp;
@@ -380,6 +380,13 @@ final class Touchpad {
             pillPhone.setPadding(ph, pv, ph, pv);
             pillPhone.setText("📱 手机");
             pillPhone.setOnClickListener(v -> svc.openMirrored(null, null));
+            // 工作模式：飞连连上 + Slack / Linear / 飞书 开到眼镜上
+            pillWork = new android.widget.TextView(wc);
+            pillWork.setTextColor(Color.WHITE);
+            pillWork.setTextSize(13);
+            pillWork.setPadding(ph, pv, ph, pv);
+            pillWork.setText("💼 工作");
+            pillWork.setOnClickListener(v -> { setPillShown(false); svc.enterWorkMode(); });
             pillStatus = new android.widget.TextView(wc);
             pillStatus.setTextColor(0xFFB8C0CC);
             pillStatus.setTextSize(13);
@@ -411,6 +418,7 @@ final class Touchpad {
             pill.addView(pillMode);
             pill.addView(pillPhone);
             pill.addView(pillBell);
+            pill.addView(pillWork);
             pill.addView(pillStatus);
             pill.addView(pillApp);
             pill.addView(pillMirror);
@@ -799,6 +807,17 @@ final class Touchpad {
             h.postDelayed(() -> { px = x0 + k * 15; hx = px; placePointer(); pumpHold(); }, 1000 + i * 30);
         }
         h.postDelayed(() -> { maxFingers = 0; endHold(); }, 1900);
+    }
+
+    /** 调试：光标挪到某处，按和手指轻点完全一样的路径点一下（悬停 → 按下 → holdMs 后松开） */
+    void debugClick(float x, float y, long holdMs) {
+        moveTo(x, y);
+        lastHover = 0;
+        hover();
+        h.postDelayed(() -> {
+            pressLeft();
+            h.postDelayed(() -> releaseLeft(false, holdMs, false), holdMs);
+        }, 60);
     }
 
     /** 调试：直接把光标放到某处 */

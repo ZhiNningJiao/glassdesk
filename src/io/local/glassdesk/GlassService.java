@@ -222,6 +222,10 @@ public class GlassService extends AccessibilityService implements DisplayManager
             } else if (ACTION_RECENTS.equals(a)) {
                 getSystemService(android.app.NotificationManager.class).cancel(NOTIF_STUCK);
                 performGlobalAction(GLOBAL_ACTION_RECENTS);
+            } else if ("io.local.glassdesk.CLICK".equals(a)) {
+                if (touchpad != null) touchpad.debugClick(i.getIntExtra("x", 960), i.getIntExtra("y", 540), i.getIntExtra("ms", 80));
+            } else if ("io.local.glassdesk.WORK".equals(a)) {
+                enterWorkMode();
             } else if (ACTION_POINTER.equals(a)) {
                 if (touchpad != null) touchpad.moveTo(i.getIntExtra("x", 960), i.getIntExtra("y", 540));
             }
@@ -349,6 +353,84 @@ public class GlassService extends AccessibilityService implements DisplayManager
         openMirrored(pkg, null);
     }
 
+    // ---------------- 工作模式：飞连连上 + Slack / Linear / 飞书 开在眼镜上 ----------------
+    //  顶栏和眼镜桌面上的「💼 工作」。一点：
+    //   1. 飞连没连就连上（增强模式下点飞连自己的下拉快捷开关；没有增强模式就把飞连开到眼镜上让你点）；
+    //   2. 依次把 Slack、Linear、飞书开到眼镜上（都进任务栏），飞书留在最前面。
+
+    static final String CORPLINK = "com.volcengine.corplink";
+    static final String CORPLINK_TILE = CORPLINK + "/com.bytedance.topgo.widget.QSTileService";
+    /** 按这个顺序开，最后一个留在最前面 */
+    static final String[] WORK_APPS = {"com.Slack", "app.linear", "com.ss.android.lark"};
+    private boolean workBusy;
+
+    /** 现在有没有 VPN 连着（不分是谁的） */
+    private boolean vpnUp() {
+        try {
+            android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+            for (android.net.Network n : cm.getAllNetworks()) {
+                android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                if (nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    /** 飞连的 VPN 连着吗。增强模式下能看出 VPN 是谁的；看不出来时有 VPN 就算。后台线程调。 */
+    private boolean corplinkUp() {
+        if (!vpnUp()) return false;
+        if (!Shell.ready()) return true;
+        String out = Shell.run("dumpsys vpn_management");
+        if (out == null) return true;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Active package name: (\\S+)").matcher(out);
+        return !m.find() || CORPLINK.equals(m.group(1));
+    }
+
+    private void workHint(String s) { h.post(() -> { if (touchpad != null) touchpad.showHint(s); }); }
+
+    void enterWorkMode() {
+        if (glassesId == -1 || exited() || workBusy) return;
+        workBusy = true;
+        logEvent("工作模式");
+        workHint("工作模式：连飞连，打开 Slack / Linear / 飞书…");
+        new Thread(() -> {
+            String vpn;
+            try {
+                boolean up = corplinkUp();
+                if (up) vpn = "飞连已连着";
+                else if (Shell.ready()) {
+                    Shell.run("cmd statusbar click-tile " + CORPLINK_TILE);
+                    for (int i = 0; i < 16 && !up; i++) {
+                        try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+                        up = vpnUp();
+                    }
+                    up = up && corplinkUp();
+                    vpn = up ? "飞连已连上" : "飞连没连上";
+                } else vpn = "飞连没连";
+                boolean ok = up;
+                logEvent("工作模式：" + vpn);
+                h.post(() -> openWorkApps(0, ok, vpn));
+            } catch (Throwable t) {
+                workBusy = false;
+                reportCaught("work", t);
+            }
+        }, "glassdesk-work").start();
+    }
+
+    private void openWorkApps(int i, boolean vpnOk, String vpn) {
+        if (glassesId == -1 || exited()) { workBusy = false; return; }
+        if (i < WORK_APPS.length) {
+            if (getPackageManager().getLaunchIntentForPackage(WORK_APPS[i]) != null) bringToFront(WORK_APPS[i]);
+            h.postDelayed(() -> openWorkApps(i + 1, vpnOk, vpn), i + 1 < WORK_APPS.length ? 1800 : 1200);
+            return;
+        }
+        workBusy = false;
+        if (vpnOk) { workHint("工作模式 · " + vpn + " · Slack / Linear / 飞书 在任务栏"); return; }
+        // 飞连连不上（没有增强模式，或者它要你登录/验证）：开到眼镜上让你点一下
+        workHint(vpn + "：在飞连里点一下连接，再从任务栏回飞书");
+        if (getPackageManager().getLaunchIntentForPackage(CORPLINK) != null) bringToFront(CORPLINK);
+    }
+
     String appLabel(String pkg) {
         try {
             android.content.pm.PackageManager pm = getPackageManager();
@@ -467,6 +549,8 @@ public class GlassService extends AccessibilityService implements DisplayManager
         f.addAction(ACTION_RESTORE);
         f.addAction(ACTION_BLACK);
         f.addAction(ACTION_POINTER);
+        f.addAction("io.local.glassdesk.WORK");
+        f.addAction("io.local.glassdesk.CLICK");
         f.addAction(ACTION_LAUNCHER);
         f.addAction(ACTION_EXIT);
         f.addAction(ACTION_RECENTS);

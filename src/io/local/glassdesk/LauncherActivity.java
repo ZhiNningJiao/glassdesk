@@ -224,6 +224,32 @@ public class LauncherActivity extends Activity {
         return best;
     }
 
+    AppEntry findPkg(String pkg) {
+        for (AppEntry x : allApps) if (x.cn.getPackageName().equals(pkg)) return x;
+        return null;
+    }
+
+    /**
+     * 眼镜桌面第一页「常用工作台」里放什么（按顺序）：包名 = App；「folder:名字」= 手机桌面上的那个文件夹。
+     * prefs "workbench" 逗号分隔可改。
+     */
+    static final String DEFAULT_WORKBENCH =
+            "com.ss.android.lark,com.Slack,app.linear,com.ichi2.anki,"
+                    + "tv.danmaku.bili,com.google.android.youtube,com.creator.video.potplayer,com.predidit.kazumi";
+
+    List<String> workbench() {
+        List<String> out = new ArrayList<>();
+        String s = getSharedPreferences("glassdesk", MODE_PRIVATE).getString("workbench", DEFAULT_WORKBENCH);
+        for (String p : s.split(",")) {
+            p = p.trim();
+            if (out.contains(p)) continue;
+            if (p.startsWith("folder:") ? p.length() > 7 : findPkg(p) != null) out.add(p);
+        }
+        return out;
+    }
+
+    void workMode() { GlassService s = GlassService.instance; if (s != null) s.enterWorkMode(); }
+
     void launchApp(AppEntry e) { launch(e); }
 
     void openCategory(String cat) { current = cat; buildCategories(); }

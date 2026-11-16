@@ -37,6 +37,9 @@ final class Shell {
             "settings get system show_touches",
             "settings put system show_touches ",
             "wm density ",
+            // 工作模式连飞连：看现在是谁的 VPN（只读）、点一下飞连自己的下拉快捷开关（和你手点一样）
+            "dumpsys vpn_management",
+            "cmd statusbar click-tile com.volcengine.corplink/com.bytedance.topgo.widget.QSTileService",
     };
     private static final Pattern SAFE = Pattern.compile("[A-Za-z0-9 ._/:=-]+");
 
