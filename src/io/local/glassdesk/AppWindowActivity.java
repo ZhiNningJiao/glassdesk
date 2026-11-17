@@ -76,6 +76,11 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         instance = this;
         pkg = getIntent().getStringExtra(EXTRA_PKG);
         wide = isWide(pkg);
+        // 这个窗口不拿焦点：眼镜上每点一下，鼠标先按在这个窗口上，它要是能拿焦点，系统就把焦点挪到眼镜屏，
+        // 输入法跟着去服务这个窗口、从虚拟屏里的飞书身上撤下来——键盘一点就没（2026-11-17 抓到：
+        // isSecurity attribute.packageName=io.local.glassdesk、Touched window was removed: InputMethod）。
+        // 不拿焦点后焦点一直留在虚拟屏里的 App 上；返回由触控板直接发给虚拟屏（sendBack），不靠这个窗口收按键。
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
         FrameLayout root = new FrameLayout(this);
         rootView = root;
         root.setBackgroundColor(0xFF0B0D11);
