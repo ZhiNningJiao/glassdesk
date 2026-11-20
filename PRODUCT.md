@@ -58,7 +58,9 @@
 
 - VLC 默认把眼镜当「第二屏」：视频画在一块 Presentation 窗口里铺满眼镜，盖住了它自己的播放界面（控件、倍速都在下面）。
   停止播放后那块窗口还会留一个 VLC 投屏图标。这是 VLC 的设置，不是 GlassDesk 能改的：
-  在 VLC 设置里打开「首选克隆模式（Prefer clone）」（视频 / 显示设置里），视频就画在播放界面里，控件正常。
+  VLC「设置 → 附加设置 → 视频 → 外置显示器 → 克隆优先」打勾（源码里是 preferences_video.xml 的
+  enable_clone_mode，默认关；关着时 VideoPlayerActivity 走 player_remote_control 布局）。
+  2026-11-20 已在这台手机上打开，眼镜上播放有标题、进度条、暂停，「⋯」里有播放速度。
 
 ## 三类 App
 
