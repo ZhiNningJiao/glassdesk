@@ -67,6 +67,11 @@ final class Notifs {
         if (pkg.equals(svc.getPackageName()) || pkg.equals("android") || pkg.startsWith("com.android.systemui")) return;
         if (!(e.getParcelableData() instanceof Notification)) return;     // Toast 也走这个事件，过滤掉
         Notification n = (Notification) e.getParcelableData();
+        // 飞书会议的前台通知（「xxx 的视频会议 · 会议进行中」）：记下它的跳转，「回到会议」用；不当普通通知弹
+        if (GlassService.LARK.equals(pkg) && "vc_foreground".equals(n.getChannelId())) {
+            svc.meetingIntent = n.contentIntent;
+            return;
+        }
         if ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;     // 下载进度、音乐播放这类常驻的不弹
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
         Bundle ex = n.extras;

@@ -104,6 +104,14 @@ final class HomeView {
         top.addView(chip("▦ 全部应用", () -> a.openCategory("全部")));
         top.addView(chip(cursorMode, a::toggleCursorMode));
         top.addView(modeChip(work));
+        if (a.meetingActive()) {
+            TextView meet = (TextView) chip("📞 回到会议", a::openMeeting);
+            GradientDrawable mg = new GradientDrawable();
+            mg.setCornerRadius(dp(16));
+            mg.setColor(0x6633B36B);
+            meet.setBackground(mg);
+            top.addView(meet);
+        }
         top.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1));
         android.widget.TextClock clock = new android.widget.TextClock(a);
         clock.setFormat24Hour("HH:mm");

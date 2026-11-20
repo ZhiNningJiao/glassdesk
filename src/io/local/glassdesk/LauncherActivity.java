@@ -164,6 +164,8 @@ public class LauncherActivity extends Activity {
         buildCategories();
         resumed = true;
         updateModeBtn();
+        GlassService gs = GlassService.instance;
+        if (gs != null) gs.refreshMeeting(changed -> { if (changed && resumed && !isFinishing()) buildCategories(); });
         h.removeCallbacks(tick);
         h.postDelayed(tick, 30000);
     }
@@ -249,6 +251,10 @@ public class LauncherActivity extends Activity {
     }
 
     boolean isWorkMode() { GlassService s = GlassService.instance; return s != null && s.workMode(); }
+
+    boolean meetingActive() { GlassService s = GlassService.instance; return s != null && s.meetingActive; }
+
+    void openMeeting() { GlassService s = GlassService.instance; if (s != null) s.openMeeting(); }
 
     void toggleWorkMode() { GlassService s = GlassService.instance; if (s != null) s.toggleWorkMode(); }
 

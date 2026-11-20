@@ -311,7 +311,7 @@ final class Touchpad {
 
     static final long PILL_REVEAL_MS = 120, PILL_HIDE_MS = 450;
     private LinearLayout pill;
-    private android.widget.TextView pillMode, pillBell, pillPhone, pillWork, pillStatus, pillApp, pillMirror, pillClose;
+    private android.widget.TextView pillMode, pillBell, pillPhone, pillWork, pillMeet, pillStatus, pillApp, pillMirror, pillClose;
     private String pillAppPkg;
     private WindowManager pillWm;
     private WindowManager.LayoutParams pillLp;
@@ -340,6 +340,7 @@ final class Touchpad {
         try {
             if (on) {
                 updatePill();
+                svc.refreshMeeting(changed -> { if (changed) updatePill(); });   // 有没有会议在开：查完再补上按钮
                 pillWm.addView(pill, pillLp);
                 pill.post(() -> pillBottom = pillLp.y + pill.getHeight());
                 raisePointer();
@@ -386,6 +387,13 @@ final class Touchpad {
             pillWork.setTextSize(13);
             pillWork.setPadding(ph, pv, ph, pv);
             pillWork.setOnClickListener(v -> { setPillShown(false); svc.toggleWorkMode(); });
+            // 飞书会议在开：回到会议（会议的悬浮窗在手机主屏上，眼镜里点不着）
+            pillMeet = new android.widget.TextView(wc);
+            pillMeet.setTextColor(0xFF7CE0A0);
+            pillMeet.setTextSize(13);
+            pillMeet.setPadding(ph, pv, ph, pv);
+            pillMeet.setText("📞 回到会议");
+            pillMeet.setOnClickListener(v -> { setPillShown(false); svc.openMeeting(); });
             pillStatus = new android.widget.TextView(wc);
             pillStatus.setTextColor(0xFFB8C0CC);
             pillStatus.setTextSize(13);
@@ -418,6 +426,7 @@ final class Touchpad {
             pill.addView(pillPhone);
             pill.addView(pillBell);
             pill.addView(pillWork);
+            pill.addView(pillMeet);
             pill.addView(pillStatus);
             pill.addView(pillApp);
             pill.addView(pillMirror);
@@ -441,6 +450,11 @@ final class Touchpad {
         boolean work = svc.workMode();
         pillWork.setText(work ? "💼 工作中" : "🏠 通用");
         pillWork.setTextColor(work ? 0xFF8AB4F8 : Color.WHITE);
+        pillMeet.setVisibility(svc.meetingActive ? View.VISIBLE : View.GONE);
+        // 顶栏已经露出来时内容变了（比如「回到会议」后补上）：窗口按新内容重新量宽，不然字会被挤成竖排
+        if (pillShown && pill != null && pillWm != null) {
+            try { pillWm.updateViewLayout(pill, pillLp); } catch (Exception ignored) { }
+        }
         int n = Notifs.unread();
         pillBell.setText(n > 0 ? "🔔 " + n : "🔔");
         int bat = -1;

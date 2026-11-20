@@ -650,6 +650,107 @@ public class GlassService extends AccessibilityService implements DisplayManager
         }, "glassdesk-work").start();
     }
 
+    // ---------------- 飞书会议：回到会议 ----------------
+    //  会议缩小以后，飞书的会议悬浮窗是加在手机主屏上的（APPLICATION_OVERLAY，display 0），被黑屏层盖着，
+    //  眼镜上看不到也点不着；一切到别的 App 就回不去会议（2026-11-20 我在现场踩到）。
+    //  所以 GlassDesk 自己给一个入口：有会议在开时，眼镜顶栏和眼镜桌面上出现「📞 回到会议」，
+    //  点了 → 打开飞书的眼镜窗口，把会议的任务挪进去（am display move-stack，实测会议不断、画面正常），
+    //  会议已经在窗口里就把它提到最前。
+
+    static final String LARK = "com.ss.android.lark";
+    static final String MEETING_CLS = "com.ss.android.vc.meeting.";
+    static final String MEETING_SERVICE = "vc.meeting.module.foregroundservice.ForegroundService";
+    volatile boolean meetingActive;
+    /** 飞书会议前台通知的跳转（Notifs 收到时记下），点了回到会议界面 */
+    volatile android.app.PendingIntent meetingIntent;
+
+    /**
+     * 后台查一次有没有飞书会议在开；查完在主线程调 after(状态变没变)。
+     * 会议缩成悬浮窗以后，会议界面的任务有时会被飞书关掉，只剩悬浮窗和一个会议前台服务，所以两样都看。
+     */
+    void refreshMeeting(java.util.function.Consumer<Boolean> after) {
+        if (!Shell.ready()) return;
+        new Thread(() -> {
+            String svcs = Shell.run("dumpsys activity services " + LARK);
+            boolean now = (svcs != null && svcs.contains(MEETING_SERVICE)) || Shell.findTaskWith(LARK, MEETING_CLS) != null;
+            if (!now) meetingIntent = null;
+            boolean changed = now != meetingActive;
+            meetingActive = now;
+            if (after != null) h.post(() -> after.accept(changed));
+        }, "glassdesk-meeting").start();
+    }
+
+    void openMeeting() {
+        if (glassesId == -1 || exited()) return;
+        if (!Server.alive() || !Shell.ready()) { workHint("要增强模式才能把会议拉回眼镜"); return; }
+        workHint("📞 回到会议…");
+        new Thread(() -> {
+            boolean hasTask = meetingTask() != null;
+            // 等飞书主界面先进窗口，会议再盖上去
+            h.post(() -> openInWindow(LARK, vd -> h.postDelayed(() -> {
+                if (hasTask) bringMeetingInto(vd, true);
+                else reopenMeeting(vd);
+            }, 900)));
+        }, "glassdesk-meeting").start();
+    }
+
+    /**
+     * 会议界面的任务没了（只剩手机主屏上的悬浮窗）：重新打开会议界面，开在眼镜窗口里。
+     * 用会议前台通知的跳转；没收到过（GlassDesk 是会议开始后才起来的）就只能提示去飞书里点会议卡片。
+     */
+    private void reopenMeeting(int vd) {
+        android.app.PendingIntent pi = meetingIntent;
+        boolean sent = false;
+        if (pi != null) {
+            try {
+                ActivityOptions o = ActivityOptions.makeBasic();
+                o.setLaunchDisplayId(vd);
+                o.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                pi.send(this, 0, null, null, null, null, o.toBundle());
+                sent = true;
+                logEvent("用会议通知回到会议");
+            } catch (Exception e) {
+                meetingIntent = null;
+            }
+        }
+        if (!sent) {
+            // 飞书首页顶上的「会议中」是个人状态，不是会议入口（点了进「我的状态」），别点它
+            workHint("会议界面被飞书关了：在飞书消息里点会议卡片回到会议");
+            logEvent("回到会议：会议界面任务不在，也没收到会议通知");
+            return;
+        }
+        h.postDelayed(() -> bringMeetingInto(vd, false), 1500);   // 会议界面开到别的屏上了就挪进来
+    }
+
+    /**
+     * 会议的任务：优先挑以 MeetingRootActivity 打底的那个（挪它进眼镜窗口，会议画面正常、计时在走；
+     * 只挪单独的 ByteRTCMeetingActivity 任务的话，飞书会把它关掉、在手机主屏上重开，2026-11-20 实测）。后台线程调。
+     */
+    private static int[] meetingTask() {
+        int[] t = Shell.findTaskWith(LARK, "MeetingRootActivity");
+        return t != null ? t : Shell.findTaskWith(LARK, MEETING_CLS);
+    }
+
+    private void bringMeetingInto(int vd, boolean report) {
+        new Thread(() -> {
+            int[] t = meetingTask();
+            if (t == null) {
+                if (report) workHint("没有进行中的飞书会议");
+                return;
+            }
+            if (t[1] != vd) {
+                Shell.run("am display move-stack " + t[0] + " " + vd);
+                logEvent("会议任务 " + t[0] + " 从屏 " + t[1] + " 挪进眼镜窗口 " + vd);
+            } else {
+                h.post(() -> {
+                    try { getSystemService(android.app.ActivityManager.class).moveTaskToFront(t[2], 0); }
+                    catch (Exception e) { Log.w(TAG, "moveTaskToFront " + e); }
+                    logEvent("会议已在眼镜窗口里，提到最前");
+                });
+            }
+        }, "glassdesk-meeting").start();
+    }
+
     // ---------------- 眼镜窗口里返回到底：关窗口回眼镜桌面 ----------------
     //  窗口里的 App（飞书、微信）退到最底层后，虚拟屏上露出的是它自己的空桌面。返回键之后看一眼：
     //  App 的窗口不在了，就关掉眼镜窗口、回到眼镜桌面（工作模式下就是工作桌面），和普通 App 返回到底一样。

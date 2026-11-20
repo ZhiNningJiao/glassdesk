@@ -229,11 +229,13 @@ public class AppWindowActivity extends Activity implements SurfaceHolder.Callbac
         GlassService s = GlassService.instance;
         if (s == null || pkg == null || displayId < 0) return;
         int id = displayId;
-        Runnable after = afterLaunch;
-        afterLaunch = null;
         s.launchOnDisplay(pkg, id, () -> {
             launched = true;
             launchedAt = android.os.SystemClock.uptimeMillis();
+            // 在开完的时候才取：开的过程中（am start 要几百毫秒）才登记进来的也要执行
+            // （以前开始时就取走，「回到会议」、通知跳转这类晚一步登记的就被丢了，2026-11-20 抓到）
+            Runnable after = afterLaunch;
+            afterLaunch = null;
             if (after != null) h.postDelayed(after, 600);
         });
     }

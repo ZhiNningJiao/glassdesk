@@ -39,6 +39,10 @@ final class Shell {
             "wm density ",
             // 工作模式连飞连：看现在是谁的 VPN（只读）、点一下飞连自己的下拉快捷开关（和你手点一样）
             "dumpsys vpn_management",
+            // 「回到会议」：把飞书会议的任务挪进眼镜窗口的虚拟屏
+            "am display move-stack ",
+            // 飞书会议还在不在开：会议期间飞书挂着一个会议前台服务（只读，输出只有飞书自己的服务）
+            "dumpsys activity services com.ss.android.lark",
             "cmd statusbar click-tile com.volcengine.corplink/com.bytedance.topgo.widget.QSTileService",
     };
     private static final Pattern SAFE = Pattern.compile("[A-Za-z0-9 ._/:=-]+");
@@ -232,6 +236,33 @@ final class Shell {
         }
         StuckTask t = taskOn(pkg, displayId);
         return t != null && t.cleanFull(w, h);
+    }
+
+    private static final Pattern TOP_ACT = Pattern.compile("topActivity=ComponentInfo\\{([\\w.]+)/([\\w.$]+)\\}");
+
+    /**
+     * 找某个包里「顶上 Activity 或根 Activity 的类名含 clsPart」的任务，所有屏都找。
+     * @return {RootTask id, 所在屏, taskId}；没有返回 null
+     */
+    static int[] findTaskWith(String pkg, String clsPart) {
+        String out = run("am stack list");
+        if (out == null) return null;
+        int root = -1, disp = -1;
+        for (String line : out.split("\n")) {
+            Matcher m = ROOT.matcher(line);
+            if (m.find()) { root = Integer.parseInt(m.group(1)); disp = Integer.parseInt(m.group(6)); continue; }
+            Matcher tm = TASK.matcher(line);
+            if (!tm.find() || root < 0) continue;
+            if (pkg.equals(tm.group(2))) {
+                Matcher top = TOP_ACT.matcher(line);
+                String topCls = top.find() ? top.group(2) : "";
+                if (tm.group(3).contains(clsPart) || topCls.contains(clsPart)) {
+                    return new int[]{root, disp, Integer.parseInt(tm.group(1))};
+                }
+            }
+            root = -1;
+        }
+        return null;
     }
 
     /** 某块屏上某个包的任务（第一个） */

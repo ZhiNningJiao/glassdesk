@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 主页显示 Wi-Fi/移动数据（只读网络状态，App 仍然没有联网权限） -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 「回到会议」：会议已经在眼镜窗口里时，把会议的任务提到最前（moveTaskToFront） -->
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
     <!-- 眼镜模式的常驻通知（里面有「退出眼镜模式」）和「可能卡尺寸」的提醒 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 映射：微信这类 App 在手机上跑，把手机画面画到眼镜上（录屏类前台服务，授权由用户在系统框里点） -->
