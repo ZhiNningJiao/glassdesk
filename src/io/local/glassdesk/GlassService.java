@@ -104,7 +104,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private DisplayManager dm;
-    private int glassesId = -1;
+    private volatile int glassesId = -1;
     private boolean pendingUnlock = false;
     private boolean restoring = false;
     private View black;
@@ -887,6 +887,7 @@ public class GlassService extends AccessibilityService implements DisplayManager
         h.postDelayed(adbWatch, 5_000);
         Server.setOnDeath(() -> h.post(() -> { if (glassesId != -1 && !exited()) ensureServerLater(2500); }));
         startWatchdog();
+        GlassButton.start();
         // 手机边上的无障碍悬浮按钮：默认点一下是「关掉 GlassDesk 的无障碍」（2026-11-14 你在映射时碰到，眼镜模式整个失灵）。
         // 声明 flagRequestAccessibilityButton 后，点它改成交给 GlassDesk：回到眼镜 / 打开眼镜桌面，不会再关掉服务。
         try {
@@ -1141,6 +1142,43 @@ public class GlassService extends AccessibilityService implements DisplayManager
                 .build();
         try { getSystemService(android.app.NotificationManager.class).notify(NOTIF_MODE, n); }
         catch (Exception e) { Log.w(TAG, "mode notification failed " + e); }
+    }
+
+    /** 真眼镜插着、眼镜模式开着（GlassButton 的线程会来问） */
+    boolean glassesPlugged() { return glassesId != -1 && !exited() && !simGlasses(); }
+
+    /**
+     * 眼镜右上角 X 键（见 GlassButton）。默认：单击 = 返回，双击 = 眼镜桌面，长按 = 光标复位。
+     * prefs xbtn_single / xbtn_double / xbtn_long 可改成 back / home / recenter / gyro（切陀螺仪/触控板）/ none。
+     * 眼镜自己仍会弹一下「没有空间之眼，菜单无效」——那是眼镜固件画的，GlassDesk 关不掉。
+     */
+    void onGlassesButton(int key, int gesture) {
+        h.post(() -> {
+            if (key != GlassButton.KEY_X) { logEvent("眼镜按键 key=" + key + " gesture=" + gesture + "（没分配）"); return; }
+            String pref = gesture == GlassButton.SINGLE ? "xbtn_single" : gesture == GlassButton.DOUBLE ? "xbtn_double" : "xbtn_long";
+            String def = gesture == GlassButton.SINGLE ? "back" : gesture == GlassButton.DOUBLE ? "home" : "recenter";
+            String act = prefs().getString(pref, def);
+            String name = gesture == GlassButton.SINGLE ? "单击" : gesture == GlassButton.DOUBLE ? "双击" : "长按";
+            logEvent("眼镜 X 键" + name + " → " + act + (directTouch ? "（映射中）" : ""));
+            switch (act) {
+                case "back":
+                    if (touchpad != null) touchpad.back(); else performGlobalAction(GLOBAL_ACTION_BACK);
+                    break;
+                case "home":
+                    if (directTouch) backToGlasses();
+                    else if (touchpad != null) touchpad.goGlassesHome();
+                    else openLauncherOn(null);
+                    break;
+                case "recenter":
+                    if (touchpad != null) touchpad.recenter(); else if (directTouch) backToGlasses();
+                    break;
+                case "gyro":
+                    if (touchpad != null) { touchpad.setGyro(!touchpad.isGyro()); touchpad.showHint(touchpad.isGyro() ? "陀螺仪模式" : "触控板模式"); }
+                    break;
+                default:
+                    break;
+            }
+        });
     }
 
     /** 无障碍悬浮按钮：插着眼镜 = 回到眼镜（映射中）或打开眼镜桌面；没插 = 打开 GlassDesk 主页 */

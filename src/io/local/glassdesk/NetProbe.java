@@ -39,6 +39,18 @@ public final class NetProbe {
             System.out.println("scan done " + from + "-" + to + ", open " + open);
             return;
         }
+        if ("watch".equals(mode)) {   // watch eth0 169.254.2.1 秒数 端口...：同时挂几个端口，打印 IMU 以外的一切
+            int secs = Integer.parseInt(a[3]);
+            for (int i = 4; i < a.length; i++) {
+                final int p = Integer.parseInt(a[i]);
+                Thread t = new Thread(() -> watch(iface, host, p, secs));
+                t.setDaemon(true);
+                t.start();
+            }
+            Thread.sleep(secs * 1000L + 500);
+            System.out.println("watch done");
+            return;
+        }
         int port = Integer.parseInt(a[3]);
         int max = a.length > 4 ? Integer.parseInt(a[4]) : 512;
         int ms = a.length > 5 ? Integer.parseInt(a[5]) : 3000;
@@ -61,6 +73,66 @@ public final class NetProbe {
         System.out.println(total + " bytes in " + reads + " reads, " + el + "ms (" + (total * 1000 / el) + " B/s)");
         System.out.println(hex);
         Os.close(fd);
+    }
+
+    /** 52998 是 134 字节一帧、以 28 36 00 00 00 80 开头的 IMU 流：只报帧头不对的数据、加速度突变、每 5 秒一行统计；其它端口原样打印。 */
+    private static void watch(String iface, InetAddress host, int port, int secs) {
+        String tag = "[" + port + "] ";
+        long t0 = System.currentTimeMillis();
+        try {
+            FileDescriptor fd = open(iface, 1000);
+            Os.connect(fd, host, port);
+            System.out.println(tag + "connected");
+            byte[] buf = new byte[65536];
+            java.io.ByteArrayOutputStream pend = new java.io.ByteArrayOutputStream();
+            long frames = 0, odd = 0, lastStat = t0;
+            while (System.currentTimeMillis() - t0 < secs * 1000L) {
+                int n;
+                try { n = Os.read(fd, buf, 0, buf.length); }
+                catch (ErrnoException e) { if (e.errno == OsConstants.EAGAIN) continue; System.out.println(tag + "read " + OsConstants.errnoName(e.errno)); break; }
+                if (n <= 0) { System.out.println(tag + "closed by peer"); break; }
+                long now = System.currentTimeMillis();
+                if (port != 52998) { System.out.println(tag + ts(now) + " " + n + "B " + hex(buf, 0, Math.min(n, 96))); continue; }
+                pend.write(buf, 0, n);
+                byte[] s = pend.toByteArray();
+                int i = 0;
+                while (s.length - i >= 134) {
+                    if (imuHead(s, i)) {
+                        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(s).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                        float ax = b.getFloat(i + 46), ay = b.getFloat(i + 50), az = b.getFloat(i + 54);
+                        double g = Math.sqrt(ax * ax + ay * ay + az * az);
+                        if (Math.abs(g - 9.8) > 2.5) System.out.println(tag + ts(now) + String.format(" accel |a|=%.1f (%.1f %.1f %.1f)", g, ax, ay, az));
+                        frames++;
+                        i += 134;
+                    } else {
+                        int j = i + 1;
+                        while (j + 6 <= s.length && !imuHead(s, j)) j++;
+                        if (j + 6 > s.length) break;   // 等更多数据
+                        odd++;
+                        System.out.println(tag + ts(now) + " non-IMU " + (j - i) + "B " + hex(s, i, Math.min(j - i, 96)));
+                        i = j;
+                    }
+                }
+                pend.reset();
+                pend.write(s, i, s.length - i);
+                if (now - lastStat >= 5000) { System.out.println(tag + ts(now) + " imu frames " + frames + ", non-IMU " + odd); lastStat = now; }
+            }
+            Os.close(fd);
+        } catch (Exception e) {
+            System.out.println(tag + "error " + e);
+        }
+    }
+
+    private static boolean imuHead(byte[] s, int i) {
+        return (s[i] & 0xff) == 0x28 && (s[i + 1] & 0xff) == 0x36 && s[i + 2] == 0 && s[i + 3] == 0 && s[i + 4] == 0 && (s[i + 5] & 0xff) == 0x80;
+    }
+
+    private static String ts(long ms) { return new java.text.SimpleDateFormat("HH:mm:ss.SSS").format(new java.util.Date(ms)); }
+
+    private static String hex(byte[] b, int off, int n) {
+        StringBuilder h = new StringBuilder();
+        for (int k = 0; k < n; k++) h.append(String.format("%02x", b[off + k] & 0xff)).append(' ');
+        return h.toString();
     }
 
     private static FileDescriptor open(String iface, int timeoutMs) throws Exception {
