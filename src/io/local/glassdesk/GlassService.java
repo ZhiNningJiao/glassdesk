@@ -1148,18 +1148,19 @@ public class GlassService extends AccessibilityService implements DisplayManager
     boolean glassesPlugged() { return glassesId != -1 && !exited() && !simGlasses(); }
 
     /**
-     * 眼镜右上角 X 键（见 GlassButton）。默认：单击 = 返回，双击 = 眼镜桌面，长按 = 光标复位。
+     * 眼镜右上角快捷键（见 GlassButton）。默认：单击 = 返回，双击 = 眼镜桌面，长按 = 光标复位。
      * prefs xbtn_single / xbtn_double / xbtn_long 可改成 back / home / recenter / gyro（切陀螺仪/触控板）/ none。
-     * 眼镜自己仍会弹一下「没有空间之眼，菜单无效」——那是眼镜固件画的，GlassDesk 关不掉。
+     * 眼镜菜单「设置 → 快捷键」要都设成「无」，不然眼镜还会弹「XREAL Eye 未连接」（眼镜固件画的，GlassDesk 关不掉）。
+     * 别的键（红色 X、+/−）眼镜自己要用来开菜单、调亮度，不接管，只记 logcat。
      */
     void onGlassesButton(int key, int gesture) {
         h.post(() -> {
-            if (key != GlassButton.KEY_X) { logEvent("眼镜按键 key=" + key + " gesture=" + gesture + "（没分配）"); return; }
+            if (key != GlassButton.KEY_QUICK) { Log.i(TAG, "眼镜按键 key=" + key + " gesture=" + gesture + "（不接管）"); return; }
             String pref = gesture == GlassButton.SINGLE ? "xbtn_single" : gesture == GlassButton.DOUBLE ? "xbtn_double" : "xbtn_long";
             String def = gesture == GlassButton.SINGLE ? "back" : gesture == GlassButton.DOUBLE ? "home" : "recenter";
             String act = prefs().getString(pref, def);
             String name = gesture == GlassButton.SINGLE ? "单击" : gesture == GlassButton.DOUBLE ? "双击" : "长按";
-            logEvent("眼镜 X 键" + name + " → " + act + (directTouch ? "（映射中）" : ""));
+            logEvent("眼镜快捷键" + name + " → " + act + (directTouch ? "（映射中）" : ""));
             switch (act) {
                 case "back":
                     if (touchpad != null) touchpad.back(); else performGlobalAction(GLOBAL_ACTION_BACK);

@@ -13,12 +13,13 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 
 /**
- * 眼镜右上角的「X 键」（原本给空间之眼拍照/菜单用，没有空间之眼时只弹「菜单无效」）。
+ * 眼镜右上角的「快捷键」（XREAL 叫 Quick Button；连过空间之眼后被眼镜自动设成拍照/录像，没有空间之眼就弹「XREAL Eye 未连接」）。
+ * 眼镜菜单「设置 → 快捷键」里单击/长按/双击都设成「无」后不再弹框，按下/松开照样发（2026-11-22 实测）。
  *
  * 这个键不走安卓输入（眼镜那个 HID 键盘设备按了没有任何事件，2026-11-22 getevent 实测），
  * 而是眼镜固件通过 USB 网卡（eth0，眼镜 169.254.2.1）的 52999 端口往外推事件。连上就推，GlassDesk 只读不写：
  *   帧 = 0x27, 类型(1 字节), 长度(4 字节大端), 内容
- *   类型 0x2e：按下/松开（内容 int 小端：[0]=键号，X 键 = 4，[1]=1 按下 / 2 松开）← 用这个
+ *   类型 0x2e：按下/松开（内容 int 小端：[0]=键号：快捷键 = 4，红色 X = 3（双击开菜单），+/− = 1、2，[1]=1 按下 / 2 松开）← 用这个
  *   类型 0x12：眼镜自己判的手势（[0]=1 单击 / 2 双击 / 3 长按，[1]=键号）；它的大框弹着时不发，不能用
  *   类型 0x8a：每 10 秒一次的温度之类；0x3d：2 字节，含义不明。都不管
  * GlassDesk 自己判：松开后 0.32 秒内没再按 = 单击，0.32 秒内又按 = 双击（第二下松开时触发），按住 0.7 秒 = 长按。
@@ -26,7 +27,7 @@ import java.net.SocketTimeoutException;
 final class GlassButton {
     private static final String TAG = "GlassDesk.Button";
     static final int SINGLE = 1, DOUBLE = 2, LONG = 3;
-    static final int KEY_X = 4;
+    static final int KEY_QUICK = 4;
 
     private static boolean started;
 
