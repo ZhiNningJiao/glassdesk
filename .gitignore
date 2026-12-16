@@ -1,3 +1,16 @@
 out/
 *.keystore
 device-snapshots/
+*.jks
+*.apk
+*.aab
+*.idsig
+local.properties
+.env*
+*.log
+logcat*.txt
+folders.json
+adbkey*
+.idea/
+.DS_Store
+*.hprof

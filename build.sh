@@ -2,7 +2,8 @@
 # 不用 Gradle：aapt2 → javac → d8 → zip → zipalign → apksigner
 # 用法: ./build.sh [install]
 # Mac 和 Windows（Git Bash）都能跑。可用环境变量覆盖：
-#   ANDROID_HOME      SDK 目录（Mac 默认 ~/Library/Android/sdk，Windows 默认 /d/tools/android-sdk）
+#   GLASSDESK_TOOLS   Windows 上放 SDK 和 JDK 的目录（默认 /d/tools）
+#   ANDROID_HOME      SDK 目录（Mac 默认 ~/Library/Android/sdk，Windows 默认 $GLASSDESK_TOOLS/android-sdk）
 #   JAVA_HOME         JDK 17+（Mac 默认 Homebrew openjdk@17，Windows 默认 $TOOLS/jdk/jdk-17*）
 #   BUILD_TOOLS       build-tools 版本（默认取已装的最高版本）
 #   PLATFORM          编译用的 android.jar 版本（默认 android-36）
@@ -17,7 +18,7 @@ case "$(uname -s)" in
 esac
 
 if [ $WIN = 1 ]; then
-  TOOLS=/d/tools
+  TOOLS=${GLASSDESK_TOOLS:-/d/tools}
   SDK=${ANDROID_HOME:-$TOOLS/android-sdk}
   JDK=${JAVA_HOME:-$(ls -d $TOOLS/jdk/jdk-17* | tail -1)}
   JDK=$(cygpath -u "$JDK")
